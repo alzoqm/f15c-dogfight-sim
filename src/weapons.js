@@ -2,8 +2,9 @@
 import * as THREE from 'three';
 import { isa } from './atmosphere.js';
 import { G0, D2R, clamp, interp } from './math.js';
-import { makeMissileMesh, glowTexture } from './aircraftModel.js';
+import { makeMissileMesh, glowTexture, getSharedMissileMats } from './aircraftModel.js';
 import { aeroToLocal, localToAero } from './flightmodel.js';
+import { EMISSIVE } from './lighting.js';
 
 export const MISSILES = {
   'AIM-9X':  { label: 'AIM-9X', short: 'SRM', seeker: 'IR', mass0: 85.3, mass1: 62, burn: 5.0, thrust: 11000, dia: 0.127, cd0: 0.36, maxG: 45, N: 4.0, gimbal: 90 * D2R, maxTime: 30, prox: 9, lethal: 5, arm: 0.45, flareResist: 0.85, eject: 0, smoke: 1.0, rMax: 14000, rMin: 450 },
@@ -69,13 +70,26 @@ export class Weapons {
     this.tracerCol = new Float32Array(V * 3);
     this.tracerSide = new Float32Array(V);
     this.tracerWidth = new Float32Array(V);
-    const dyn = (arr, size) => new THREE.BufferAttribute(arr, size).setUsage(THREE.DynamicDrawUsage);
+    const dyn = (arr, size, stat = false) => {
+      const a = new THREE.BufferAttribute(arr, size);
+      a.setUsage(stat ? THREE.StaticDrawUsage : THREE.DynamicDrawUsage);
+      return a;
+    };
     g.setAttribute('position', dyn(this.tracerPos, 3));
     g.setAttribute('aHead', dyn(this.tracerHead, 3));
     g.setAttribute('aTail', dyn(this.tracerTail, 3));
     g.setAttribute('aColor', dyn(this.tracerCol, 3));
-    g.setAttribute('aSide', dyn(this.tracerSide, 1));
-    g.setAttribute('aWidth', dyn(this.tracerWidth, 1));
+    // 옆·너비는 발사 내내 그대로라 한 번만 올림
+    for (let n = 0; n < this.MAXB; n++) {
+      for (let j = 0; j < 6; j++) {
+        this.tracerSide[n * 6 + j] = TRACER_LAYOUT[j][1];
+        this.tracerWidth[n * 6 + j] = TRACER_LAYOUT[j][2];
+      }
+    }
+    g.setAttribute('aSide', dyn(this.tracerSide, 1, true));
+    g.setAttribute('aWidth', dyn(this.tracerWidth, 1, true));
+    g.attributes.aSide.needsUpdate = true;
+    g.attributes.aWidth.needsUpdate = true;
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
     const tracerMat = new THREE.ShaderMaterial({
       vertexShader: /* glsl */`
@@ -86,16 +100,20 @@ export class Weapons {
         varying vec3 vColor;
         void main(){
           vColor = aColor;
-          vec4 mv = viewMatrix * vec4(position, 1.0);
-          vec4 cH = projectionMatrix * viewMatrix * vec4(aHead, 1.0);
-          vec4 cT = projectionMatrix * viewMatrix * vec4(aTail, 1.0);
+          // 머리·꼬리를 눈앞 공간에 두고 앞쪽으로 잘라 뒤집힘 방지 (조종석에서도 리본 유지)
+          vec4 mvH = viewMatrix * vec4(aHead, 1.0);
+          vec4 mvT = viewMatrix * vec4(aTail, 1.0);
+          mvH.z = min(mvH.z, -0.5);
+          mvT.z = min(mvT.z, -0.5);
+          vec4 cH = projectionMatrix * mvH;
+          vec4 cT = projectionMatrix * mvT;
           vec2 dh = cH.xy / max(cH.w, 1e-4) - cT.xy / max(cT.w, 1e-4);
           vec2 dir = length(dh) > 1e-6 ? normalize(dh) : vec2(1.0, 0.0);
           vec2 perp = vec2(-dir.y, dir.x);
-          // 세계공간 반폭(m) → NDC. 카메라 근처·뒤 정점의 폭 폭주를 막기 위해 상·하한을 둔다.
-          float wNdc = aWidth * projectionMatrix[1][1] / max(-mv.z, 1.0);
+          // 세계공간 반폭(m) → NDC. 잘라낸 머리 깊이 기준이라 폭이 튀지 않음
+          float wNdc = aWidth * projectionMatrix[1][1] / max(-mvH.z, 0.5);
           float w = clamp(wNdc, 0.002, 0.008);   // 720p에서 약 1.4~5.8 px
-          vec4 clip = projectionMatrix * mv;
+          vec4 clip = projectionMatrix * viewMatrix * vec4(position, 1.0);
           clip.xy += perp * aSide * w * clip.w;
           gl_Position = clip;
           #include <logdepthbuf_vertex>
@@ -104,7 +122,10 @@ export class Weapons {
         #include <logdepthbuf_pars_fragment>
         varying vec3 vColor;
         void main(){
-          gl_FragColor = vec4(vColor, 1.0);
+          // 앞끝 상한은 예광탄 발광 기준에 맞추고 꼬리는 자연 감쇠를 둔다
+          vec3 c = min(vColor, vec3(4.0));
+          if (!(c.x > 0.0 || c.y > 0.0 || c.z > 0.0)) discard;
+          gl_FragColor = vec4(c, 1.0);
           #include <logdepthbuf_fragment>
         }`,
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -114,11 +135,8 @@ export class Weapons {
     this.tracers.frustumCulled = false;
     this.tracers.renderOrder = 5;
     scene.add(this.tracers);
-    this.missileMats = {
-      missile: new THREE.MeshStandardMaterial({ color: 0xdedfdc, roughness: 0.5, metalness: 0.2 }),
-      seeker: new THREE.MeshStandardMaterial({ color: 0x223040, roughness: 0.1, metalness: 0.6 }),
-      band: new THREE.MeshStandardMaterial({ color: 0xd6b23a, roughness: 0.5 }),
-    };
+    // 미사일 겉모양은 기체 모듈 보관함에서 공유 (발사 때마다 만들지 않음)
+    this.missileMats = getSharedMissileMats();
     this.plumeTex = glowTexture('rgba(255,230,180,1)', 'rgba(255,120,30,0)');
   }
 
@@ -146,15 +164,32 @@ export class Weapons {
     }
   }
 
+  /** 미사일 개별 자재 정리 (공유 지오메트리·재질은 손대지 않음) */
+  _disposeMissile(m) {
+    if (!m || !m.mesh) return;
+    for (const k of ['plume', 'plumeCore']) {
+      if (m[k]) {
+        if (m[k].material) m[k].material.dispose();
+        if (m[k].parent) m[k].parent.remove(m[k]);
+      }
+    }
+    this.scene.remove(m.mesh);
+  }
+
   // ------------------------------------------------------------- 미사일
   launch(shooter, type, target) {
     const spec = MISSILES[type];
     const fm = shooter.fm;
+    // 겉모양 지오메트리·재질은 모듈 보관함 공유, 불꽃 스프라이트 자재만 발사마다 따로 둠
     const mesh = makeMissileMesh(type === 'AIM-120C' || type === 'R-77' ? 'AIM-120' : 'AIM-9', this.missileMats);
-    const plume = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.plumeTex, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false }));
-    plume.scale.setScalar(3);
+    const plume = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.plumeTex, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: 0.85 }));
+    plume.scale.setScalar(3.4);
     plume.position.z = mesh.userData.length * 0.5 + 0.6;
     mesh.add(plume);
+    const plumeCore = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.plumeTex, color: 0xfff6dd, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: 0.95 }));
+    plumeCore.scale.setScalar(1.4);
+    plumeCore.position.z = mesh.userData.length * 0.5 + 0.45;
+    mesh.add(plumeCore);
     // 발사 위치: 장착 스테이션 근사
     const station = shooter.nextStation ? shooter.nextStation(type) : [0, 0, 1];
     const pos = aeroToLocal(_a.set(...station), new THREE.Vector3()).applyQuaternion(fm.quat).add(fm.pos);
@@ -165,7 +200,7 @@ export class Weapons {
     mesh.quaternion.copy(fm.quat);
     this.scene.add(mesh);
     const m = {
-      spec, type, mesh, plume, pos, vel, prev: pos.clone(), t: 0, mass: spec.mass0, owner: shooter, target,
+      spec, type, mesh, plume, plumeCore, pos, vel, prev: pos.clone(), t: 0, mass: spec.mass0, owner: shooter, target,
       alive: true, lostT: 0, lastKnown: target ? target.fm.pos.clone() : null, trailAcc: 0, motorOn: false,
     };
     this.missiles.push(m);
@@ -266,52 +301,74 @@ export class Weapons {
         const inv = len / Math.max(1, b.v.length());
         const red = b.owner.side === 'red';
         const br = b.tracer ? 1 : 0.35;
-        // 앞끝은 주황~노랑 HDR 1.15(블룸 살짝), 뒤끝은 어둡고 가늘게
+        // 앞끝은 예광탄 발광 기준의 HDR 코어로 선명하게, 뒤끝은 어둡고 가늘게
+        const head = (EMISSIVE && EMISSIVE.tracer !== undefined) ? EMISSIVE.tracer : 4;
         this._writeTracer(n,
           b.p.x, b.p.y, b.p.z,
           b.p.x - b.v.x * inv, b.p.y - b.v.y * inv, b.p.z - b.v.z * inv,
-          1.15 * br, (red ? 0.32 : 0.5) * br, (red ? 0.05 : 0.09) * br,
-          0.25 * br, 0.06 * br, 0.01 * br);
+          head * br, (red ? 0.29 : 0.43) * head * br, (red ? 0.05 : 0.095) * head * br,
+          0.18 * br, 0.045 * br, 0.008 * br);
         n++;
       }
     }
     this.tracers.geometry.setDrawRange(0, n * 6);
-    const a = this.tracers.geometry.attributes;
-    a.position.needsUpdate = a.aHead.needsUpdate = a.aTail.needsUpdate = true;
-    a.aColor.needsUpdate = a.aSide.needsUpdate = a.aWidth.needsUpdate = true;
+    // 바뀐 구간만 올림 (0발이면 올림 생략)
+    this._markTracerRange(n);
   }
 
-  /** 예광탄 리본 6꼭짓점 기록 (판정 로직에는 영향 없음) */
+  /** 예광탄 동적 버퍼의 활성 구간만 올림 표시 */
+  _markTracerRange(n) {
+    const g = this.tracers.geometry;
+    const v = n * 6;
+    for (const k of ['position', 'aHead', 'aTail', 'aColor']) {
+      const at = g.attributes[k];
+      if (!at) continue;
+      if (at.clearUpdateRanges) {
+        at.clearUpdateRanges();
+        if (v > 0) at.addUpdateRange(0, v * at.itemSize);
+        else continue;
+      }
+      at.needsUpdate = true;
+    }
+  }
+
+  /** 예광탄 리본 6꼭짓점 기록 (판정 로직에는 영향 없음, 옆·너비는 정적 버퍼라 건드리지 않음) */
   _writeTracer(n, hx, hy, hz, tx, ty, tz, hr, hg, hb, tr, tg, tb) {
     const P = this.tracerPos, H = this.tracerHead, T = this.tracerTail;
-    const C = this.tracerCol, S = this.tracerSide, W = this.tracerWidth;
+    const C = this.tracerCol;
     for (let j = 0; j < 6; j++) {
-      const L = TRACER_LAYOUT[j], i3 = n * 18 + j * 3, i = n * 6 + j;
+      const L = TRACER_LAYOUT[j], i3 = n * 18 + j * 3;
       const x = L[0] ? tx : hx, y = L[0] ? ty : hy, z = L[0] ? tz : hz;
       P[i3] = x; P[i3 + 1] = y; P[i3 + 2] = z;
       H[i3] = hx; H[i3 + 1] = hy; H[i3 + 2] = hz;
       T[i3] = tx; T[i3 + 1] = ty; T[i3 + 2] = tz;
       C[i3] = L[0] ? tr : hr; C[i3 + 1] = L[0] ? tg : hg; C[i3 + 2] = L[0] ? tb : hb;
-      S[i] = L[1]; W[i] = L[2];
     }
   }
 
   _updateMissiles(dt, aircraft, world) {
     for (let i = this.missiles.length - 1; i >= 0; i--) {
       const m = this.missiles[i];
-      if (!m.alive) { this.scene.remove(m.mesh); this.missiles.splice(i, 1); continue; }
+      if (!m.alive) { this._disposeMissile(m); this.missiles.splice(i, 1); continue; }
       const sub = 4, h = dt / sub;
       for (let k = 0; k < sub && m.alive; k++) this._stepMissile(m, h, world, (k + 1) / sub);
       // 시각화
       m.mesh.position.copy(m.pos);
       if (m.vel.lengthSq() > 1) m.mesh.quaternion.setFromUnitVectors(_a.set(0, 0, -1), _b.copy(m.vel).normalize());
       m.plume.visible = m.motorOn;
-      m.plume.scale.setScalar(2.5 + Math.random() * 1.2);
-      // 연기 궤적: 모터 연소 중에만 방출. 간격보다 초기 지름이 커 틈 없는 연속 리본이 된다.
+      m.plumeCore.visible = m.motorOn;
+      // 매 프레임 무작위 대신 시간 기반 고주파 떨림으로 부드럽게 깜빡인다
+      const fl = Math.sin(m.t * 47.0) * 0.5 + Math.sin(m.t * 31.7 + 1.3) * 0.3 + Math.sin(m.t * 71.0 + 4.1) * 0.2;
+      m.plume.scale.setScalar(3.7 * (1 + 0.10 * fl));
+      m.plume.material.opacity = 0.82 + 0.08 * fl;
+      m.plumeCore.scale.setScalar(1.35 * (1 + 0.08 * fl));
+      m.plumeCore.material.opacity = 0.92 + 0.05 * fl;
+      // 연기 궤적: 모터 연소 중에만 방출. 방출 간격은 연기 끝 크기에 비례해 겹침·과다 그리기 줄임
       if (m.motorOn) {
         const smoke = m.spec.smoke;
         const low = smoke < 0.6;   // AIM-120/R-77 는 저연기
-        const step = low ? TRAIL_FX.lowStep : TRAIL_FX.step;
+        // 연기 방출 간격은 연기 끝 크기에 비례하되 좁혀서 구슬 끊김 없이 부드럽게 (저연기는 기존 간격 유지)
+        const step = low ? TRAIL_FX.lowStep : Math.max(1.3, Math.min(2.4, TRAIL_FX.size1 * 0.11));
         const dist = m.pos.distanceTo(m.prev);
         m.trailAcc += dist;
         while (m.trailAcc > step) {
@@ -331,14 +388,15 @@ export class Weapons {
             g, g, g * 0.96, Math.random() * 6.2832, (Math.random() - 0.5) * 0.5,
             1.05, 0.7 + Math.random() * 0.7);
         }
-        // 노즐 바로 뒤 화염 코어(HDR 1.1) + 짧은 불꽃
+        // 노즐 바로 뒤 밝은 코어와 바깥 불꽃 (밝기는 모터 발광 기준으로 맞춤)
+        const MOTOR = (EMISSIVE && EMISSIVE.missileMotor !== undefined) ? EMISSIVE.missileMotor : 4;
         const noz = (m.mesh.userData.length || 3) * 0.5 + 0.6;
         _d.set(0, 0, noz).applyQuaternion(m.mesh.quaternion).add(m.pos);
         this.fx.fire.spawn(_d.x, _d.y, _d.z, m.vel.x * 0.04, m.vel.y * 0.04, m.vel.z * 0.04,
-          0.1, low ? 4.2 : 3.4, 0.9, 1.1, 0.94, 0.62, low ? 0.85 : 0.7, 0, 0, 1.06, 0.4, 0.1);
+          0.1, low ? 4.4 : 3.6, 0.8, MOTOR, MOTOR * 0.72, MOTOR * 0.38, low ? 0.9 : 0.75, 0, 0, 1.1, 0.42, 0.1);
         if (!low || Math.random() < 0.5) {
           this.fx.fire.spawn(_d.x, _d.y, _d.z, m.vel.x * 0.02, m.vel.y * 0.02, m.vel.z * 0.02,
-            0.06, 1.8, 0.4, 1.1, 0.72, 0.25, 0.5, 0, 0, 1.02, 0.3, 0.08);
+            0.06, 2.0, 0.5, MOTOR * 0.55, MOTOR * 0.23, MOTOR * 0.06, 0.55, 0, 0, 1.0, 0.22, 0.05);
         }
       }
       m.prev.copy(m.pos);
@@ -368,7 +426,7 @@ export class Weapons {
       else { tgtPos = tgt.p; tgtVel = tgt.v; if (tgt.life <= 0) m.target = null; }
       if (tgtPos) {
         _R.subVectors(tgtPos, m.pos);
-        const range = _R.length();
+        const range = Math.max(_R.length(), 1);
         // 탐색기 짐벌 한계
         if (_W.dot(_c.copy(_R).normalize()) < Math.cos(s.gimbal)) { m.target = null; }
         // 중거리 미사일: 피트불 이전에는 발사기의 레이더 지원 필요
@@ -449,9 +507,10 @@ export class Weapons {
   }
 
   clear() {
-    for (const m of this.missiles) this.scene.remove(m.mesh);
+    for (const m of this.missiles) this._disposeMissile(m);
     this.missiles.length = 0; this.bullets.length = 0; this.flares.length = 0; this.chaff.length = 0;
     this.tracers.geometry.setDrawRange(0, 0);
+    this._markTracerRange(0);
   }
 }
 

@@ -210,6 +210,9 @@ class Fleet:
         self.ammo = np.full(B, float(GUN_AMMO))
         self.thrust_mul = np.ones(B)
         self.nz_bonus = z()
+        # 외부 장착물 (질량 kg / 항력 ΔCD) — 기본값 0이면 기존 결과와 완전히 동일
+        self.stores_mass = z()
+        self.stores_drag = z()
         # 조종 입력
         self.c_pitch, self.c_roll, self.c_yaw, self.c_thr = z(), z(), z(), z()
         self.sb_cmd = np.zeros(B, dtype=bool)
@@ -243,6 +246,11 @@ class Fleet:
         self.eng_n[idx] = np.where(thr > 0, ENG['idleN'] + (1 - ENG['idleN']) * np.minimum(thr / 0.8, 1), ENG['idleN'])
         self.eng_ab[idx] = 0; self.eng_abT[idx] = 0
         self.nzI[idx] = 0; self.nzF[idx] = 1
+        # FCS 미분·저역필터 상태도 초기화 (JS FCS.reset과 동일, P1)
+        self.alphaDot[idx] = 0
+        self.prevAlpha[idx] = 0
+        self.qDot[idx] = 0
+        self.prevQ[idx] = 0
         self.de[idx] = 0; self.da[idx] = 0; self.dr[idx] = 0
         self.crashed[idx] = False; self.overstress[idx] = False
         self.time[idx] = 0
@@ -251,7 +259,7 @@ class Fleet:
     # ------------------------------------------------------------ 한 적분 단계 (dt = 1/240)
     def step(self, dt):
         alive = ~self.crashed
-        m = MASS_EMPTY + MASS_CREW + self.fuel + self.ammo * ROUND_MASS
+        m = MASS_EMPTY + MASS_CREW + self.fuel + self.stores_mass + self.ammo * ROUND_MASS
         k = 0.55 + 0.45 * (m / INERTIA_REF['mass'])
         Ixx, Iyy, Izz, Ixz = INERTIA_REF['Ixx'] * k, INERTIA_REF['Iyy'] * k, INERTIA_REF['Izz'] * k, INERTIA_REF['Ixz'] * k
         self.time += dt
@@ -291,7 +299,7 @@ class Fleet:
         de, da, dr = self.de, self.da, self.dr
 
         CL = A['CL'] + A['CLde'] * de
-        CD = A['CD'] + A['CDde'] * de * de + 0.02 * (da * da + dr * dr)
+        CD = A['CD'] + A['CDde'] * de * de + 0.02 * (da * da + dr * dr) + self.stores_drag
         CY = A['CY'] + A['CYdr'] * dr
         Cl = A['Cl'] + A['Clda'] * da + A['Cldr'] * dr
         Cm = A['Cm'] + A['Cmde'] * de
@@ -384,14 +392,16 @@ class Fleet:
     def _fcs(self, dt, m, Ixx, Iyy, Izz, Ixz, A, alpha, beta, theta, phi, V_true, M, qbar):
         self.alphaDot = self.alphaDot + ((alpha - self.prevAlpha) / dt - self.alphaDot) * min(1.0, dt / 0.04)
         self.prevAlpha = alpha.copy()
+        # JS의 DIRECT(기계식 직결) 분기 조건. AI 기체는 CAS ON·blend 1 고정이므로 qbar < 300만 해당한다.
+        direct = qbar < 300.0
         W = m * G0
         V = np.maximum(V_true, 40)
         nzMax = np.where(m < 23000, NZ_MAX, NZ_MAX + (7.33 - NZ_MAX) * np.clip((m - 23000) / 7000, 0, 1)) + self.nz_bonus
         nzMin = NZ_MIN
         p = self.c_pitch
         nzRaw = np.where(p >= 0, 1 + p * (nzMax - 1), 1 + p * (1 - nzMin))
-        self.nzF = self.nzF + (nzRaw - self.nzF) * min(1.0, dt / 0.22)
-        nzCmd = self.nzF
+        nzF_filt = self.nzF + (nzRaw - self.nzF) * min(1.0, dt / 0.22)
+        nzCmd = nzF_filt
         qS = np.maximum(qbar * S, 1)
         aCmd = alpha_for_cl(nzCmd * W / qS, M, ALPHA_CAS_NEG, ALPHA_CAS) + self.nzI
         aCl = np.clip(aCmd, ALPHA_CAS_NEG, ALPHA_CAS)
@@ -412,8 +422,8 @@ class Fleet:
         rCmd = ps * np.sin(aEff) + G0 * np.sin(phi) * np.cos(theta) / V + 2.5 * (beta - betaCmd)
         w = self.omega
         pd = 7 * (pCmd - w[:, 0]); rd = 4 * (rCmd - w[:, 2])
-        self.qDot = self.qDot + ((w[:, 1] - self.prevQ) / dt - self.qDot) * min(1.0, dt / 0.03)
-        self.prevQ = w[:, 1].copy()
+        # JS는 DIRECT 분기에서 반환하므로 qDot/prevQ는 정상 CAS 경로에서만 갱신된다
+        qDot_new = self.qDot + ((w[:, 1] - self.prevQ) / dt - self.qDot) * min(1.0, dt / 0.03)
         qd = 11 * (qCmd - w[:, 1])
         Ip = Ixx * w[:, 0] - Ixz * w[:, 2]; Iq = Iyy * w[:, 1]; Ir = Izz * w[:, 2] - Ixz * w[:, 0]
         Mx = Ixx * pd - Ixz * rd + (w[:, 1] * Ir - w[:, 2] * Iq)
@@ -429,5 +439,19 @@ class Fleet:
         sat = alphaLimited | (de >= DE_UP - 1e-3) | (de <= -DE_DOWN + 1e-3)
         nzErr = nzCmd - self.nz
         upd = (~sat) & (np.abs(nzErr) < 1.2)
-        self.nzI = np.where(upd, np.clip(self.nzI + nzErr * 0.02 * dt, -0.02, 0.02), self.nzI)
+        nzI_new = np.where(upd, np.clip(self.nzI + nzErr * 0.02 * dt, -0.02, 0.02), self.nzI)
+
+        # ---- DIRECT 폴백 (JS와 1:1): 기계식 직결 조종면, nzI=0, nzF=clip(nz,-1,3)
+        # JS: nzF = clamp(s.nz || 1, -1, 3) — 0/무효값은 1로 대체
+        nzSafe = np.where(np.isfinite(self.nz) & (self.nz != 0.0), self.nz, 1.0)
+        deD = np.where(p >= 0, p * DE_UP, p * DE_DOWN)   # AI 기체는 트림 0 (JS의 +c.trim*10° 항은 0)
+        daD = self.c_roll * DA_MAX
+        drD = self.c_yaw * DR_MAX
+        de = np.where(direct, deD, de)
+        da = np.where(direct, daD, da)
+        dr = np.where(direct, drD, dr)
+        self.nzF = np.where(direct, np.clip(nzSafe, -1.0, 3.0), nzF_filt)
+        self.nzI = np.where(direct, 0.0, nzI_new)
+        self.qDot = np.where(direct, self.qDot, qDot_new)
+        self.prevQ = np.where(direct, self.prevQ, w[:, 1])
         return de, da, dr

@@ -1,4 +1,4 @@
-// 진입점: 렌더러/씬 구성, UI 연결, 메인 루프
+// 진입점: 렌더러와 장면 구성, 조명 보정, 후처리, 사용자 화면, 주 반복
 import * as THREE from 'three';
 import { World, BASE_ELEV } from './world.js';
 import { Effects } from './effects.js';
@@ -15,72 +15,53 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import {
+  SUN_E, SUN_ANG_RADIUS, SUN_DISK_L, SKY_IRR_RATIO, BLOOM_T_MULT,
+  SPEC_CAP, GLINT_MAX, EMISSIVE, LIGHT,
+  installShaderGuards, syncEnvMaterials
+} from './lighting.js';
 
-// 그래픽 품질 프리셋
+// 화면 품질 프리셋 (바깥에서 쓰는 이름과 단계를 그대로 둔다)
+// 높음(기본값)은 노트북·일반 GPU 에서 60fps 이상을 지키도록 그림자 2048, MSAA 2 로 둔다.
+// 4096 그림자는 매 프레임 GPU 비용이 4배이고 MSAA 4 는 대역폭을 크게 먹으므로 울트라 전용으로 남긴다.
 const DPR = window.devicePixelRatio || 1;
-// pr: 해상도 배율 / bloom: 블룸 세기(0 이면 끔) / shadow: 그림자 맵 해상도
-// msaa: HDR 렌더 타깃 멀티샘플 수(0 이면 FXAA 로 대체) / grain: 필름 그레인 배율
 const QUALITY = {
-  low:    { label: '낮음',   pr: 1,                  bloom: 0,    shadow: 1024, msaa: 0, grain: 0 },
-  medium: { label: '중간',   pr: 1,                  bloom: 0.5,  shadow: 2048, msaa: 2, grain: 0.5 },
-  high:   { label: '높음',   pr: Math.min(DPR, 1.5), bloom: 0.55, shadow: 2048, msaa: 4, grain: 1 },
-  ultra:  { label: '울트라', pr: Math.min(DPR, 2),   bloom: 0.6,  shadow: 4096, msaa: 4, grain: 1 },
+  low: { label: '낮음', pr: 1, bloom: 0, shadow: 1024, msaa: 0, grain: 0 },
+  medium: { label: '중간', pr: 1, bloom: 0.25, shadow: 2048, msaa: 2, grain: 0 },
+  high: { label: '높음', pr: Math.min(DPR, 1.5), bloom: 0.32, shadow: 2048, msaa: 2, grain: 1 },
+  ultra: { label: '울트라', pr: Math.min(DPR, 2), bloom: 0.36, shadow: 4096, msaa: 4, grain: 1 },
 };
 const SETTINGS_KEY = 'f15sim.settings.v1';
 const loadSettings = () => { try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch { return {}; } };
 const saveSettings = (o) => { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(o)); } catch { /* 저장 불가 환경 */ } };
 
-// ---------------- 렌더 파이프라인 상수 (화면 밸런스를 바꾸려면 여기만 만진다) ----------------
-// PMREM 반사 블러. 크게 주면 금속 반사가 뭉개지고, 0 이면 하늘의 태양 원반이 그대로 얼룩으로 남는다
+// 렌더 파이프라인 상수 (화면 밝기 기준은 여기서만 바꾼다)
 const ENV_SIGMA = 0.045;
-// 하늘 IBL 세기. 월드가 hemi 광을 함께 쓰므로 1.0 보다 낮춰 간접광 이중 계산을 완화한다
-const ENV_INTENSITY = 0.8;
-// PMREM 하반구(지평선 아래) 휘도. 하늘만 구우면 아래에서 올라오는 반사가 없어, 태양 그늘진
-// 기체 하면이 순검정이 된다. 값은 '햇빛 받은 지면'의 선형 휘도(0.45) = 상반구 하늘 평균(0.6)의 0.75배.
-// 기체 skin 은 envMapIntensity 0.5 · environmentIntensity 0.8 을 곱해 받으므로 이 값이
-// 하면 radiance 의 84% 를 만든다(나머지는 world.js 반구광 지면색).
-const ENV_GROUND_COLOR = 0xa8b997;
-// 위 측정(measureSkyLum)용 색은 예전 값 그대로 둔다. 노출 = EXPOSURE_K / skyLum 이라
-// 지면 원판을 밝히면 하늘 평균 휘도가 올라가 노출이 같이 떨어진다(밝히면 오히려 어두워진다).
-// 측정은 이 색으로 하고, PMREM 굽기 직전에만 ENV_GROUND_COLOR 로 바꾼다 → 노출·블룸 임계 불변.
-const ENV_GROUND_MEASURE_COLOR = 0x3d4436;
-// 노출 역산 상수: 하늘 평균 선형 휘도를 ACES 출력 0.60(표시 sRGB 약 0.80)에 두는 값.
-// three 의 ACES 는 색에 exposure/0.6 을 곱한 뒤 필름 곡선을 적용하므로
-//   ACES 출력 0.60 ← 곡선 입력 0.95 ← exposure = 0.95 * 0.6 / L = 0.57 / L
-const EXPOSURE_K = 0.57;
-const EXPOSURE_MIN = 0.18, EXPOSURE_MAX = 0.9, EXPOSURE_FALLBACK = 0.5;
-// 블룸 임계값은 측정한 하늘 휘도의 배수로 잡는다(맑은 하늘·구름은 억제, 태양·애프터버너·폭발만 번짐)
-const BLOOM_THRESHOLD_MULT = 2.2, BLOOM_THRESHOLD_MIN = 1.5, BLOOM_THRESHOLD_MAX = 6.5, BLOOM_THRESHOLD_FALLBACK = 2.4;
-const BLOOM_RADIUS = 0.45, BLOOM_SMOOTH = 0.8;
-// 필름 그레인 진폭(선형 공간 곱셈 노이즈)
-const GRAIN_AMPLITUDE = 0.05;
-// 하늘 채도 보정(가장 정확한 원인 수정): three 의 Sky 셰이더는 마지막에 pow(texColor, 1/2.4) 로
-// 표시용(gamma) 인코딩을 해 둔 값을 반환한다. 그 값을 선형 HDR 로 취급해 ACES+노출을 걸면
-// 채도가 두 번 압축되어 하늘이 회백색이 된다(실측: 20도 고도에서 채널차 B-R 28/255).
-// 인코딩 지수의 역(≈2.4)을 곱해 선형으로 되돌리고, 평균 휘도는 부팅 때 측정해 상쇄하므로
-// 노출·블룸·지면·기체 밝기는 그대로이고 하늘의 채도와 계조만 정상화된다.
-// (셰이더 문자열이 바뀌어 패치가 적용되지 않으면 자동으로 기존 동작을 유지한다)
-const SKY_LINEARIZE = true;
-// 그림자: 플레이어 주변 ±SHADOW_HALF m 만 계산해 텍셀 밀도를 확보한다
-const SHADOW_HALF = 40;
-const SHADOW_DIST = 900;        // 광원과 초점 사이 거리
-const SHADOW_RANGE = 250;       // near/far 여유 → 깊이 정밀도 확보(그림자 아크네 감소)
+const ENV_INTENSITY = 1.0;
+const EXPOSURE_MIN = 0.5, EXPOSURE_MAX = 4.0;
+const GRAIN_AMP = 0.02;
+const SHADOW_DIST = 900;
+const SHADOW_RANGE = 250;
 const SHADOW_BIAS = -0.00012;
-const NORMAL_BIAS_TEXELS = 1.25; // 법선 방향 바이어스를 텍셀 단위로 준다(기체 자기그림자 줄무늬 제거)
+const NORMAL_BIAS_TEXELS = 1.25;
 const UP_Y = new THREE.Vector3(0, 1, 0);
 
-// 색보정/비네트/필름 그레인. 반드시 OutputPass(톤매핑) 앞, 즉 선형 HDR 에서 적용한다.
-// 여기서 톤매핑이나 색공간 변환을 하지 않는다(이중 적용 금지). 밝기 곱만 하는 효과들이다.
+// 색보정 패스 (톤매핑 앞에서 선형으로만 다룬다, 이중 변환 금지)
+// 선형 HDR 에서 아주 완만한 필름 톤 커브와 분할 색조를 걸고, 태양을 바라볼 때만
+// 은은한 아나모픽 광륜을 더한다. 가산 광륜은 0.22 를 넘지 않게 엄격히 묶는다.
 const GradeShader = {
   name: 'GradeShader',
   uniforms: {
     tDiffuse: { value: null },
     uResolution: { value: new THREE.Vector2(1, 1) },
     uTime: { value: 0 },
-    uVignette: { value: 0.32 },
+    uVignette: { value: 0.15 },
     uGrain: { value: 0 },
-    uSat: { value: 1.05 },
-    uTint: { value: new THREE.Vector3(1.015, 1.0, 0.985) },
+    uSat: { value: 1.06 },
+    // xy: 화면 공간 태양 위치(uv), z: 가시성·정면도(0..1)
+    uSunScreen: { value: new THREE.Vector3(0.5, 0.5, 0) },
+    // 0..1: 천음속/고G 기동 속도 효과 세기
+    uSpeedFX: { value: 0 },
   },
   vertexShader: /* glsl */`
     varying vec2 vUv;
@@ -95,37 +76,93 @@ const GradeShader = {
     uniform float uVignette;
     uniform float uGrain;
     uniform float uSat;
-    uniform vec3 uTint;
+    uniform vec3 uSunScreen;
+    uniform float uSpeedFX;
     varying vec2 vUv;
-
-    // 값 노이즈(그레인). 프레임마다 위상이 바뀐다
+    const vec3 LUMA = vec3( 0.2126, 0.7152, 0.0722 );
     float hash21( vec2 p ) {
       p = fract( p * vec2( 123.34, 456.21 ) );
       p += dot( p, p + 45.32 );
       return fract( p.x * p.y );
     }
-
     void main() {
-      vec3 c = max( texture2D( tDiffuse, vUv ).rgb, 0.0 );
-      // 채도: 선형 휘도 기준으로 보간
-      float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) );
-      c = mix( vec3( l ), c, uSat );
-      // 색온도: 태양광의 따뜻한 틴트(아주 약하게)
-      c *= uTint;
-      // 비네트: 렌즈 낙차처럼 선형광을 곱으로 감쇠
       vec2 q = vUv - 0.5;
-      c *= mix( 1.0, clamp( 1.0 - dot( q, q ) * 1.15, 0.0, 1.0 ), uVignette );
-      // 필름 그레인: 선형 공간에서는 곱셈 노이즈가 어두운 곳과 밝은 곳에 고르게 보인다
+      float speed = clamp( uSpeedFX, 0.0, 1.0 );
+      // 화면 가장자리 15퍼센트 고리만 속도 효과를 받는다 (중앙 85퍼센트는 완전히 선명)
+      // 가장자리 중앙(위/아래/좌/우)이 1.0, 모서리가 1.41 이 되도록 반지름을 정규화한다
+      float edgeR = length( q ) / 0.5;
+      float edgeMask = smoothstep( 0.85, 1.0, edgeR );
+      vec3 col;
+      // 색수차: 가장자리에서 최대 1.5 픽셀까지만 어긋나게 한다
+      float chromaPx = 1.5 * speed * edgeMask;
+      if ( chromaPx > 0.002 ) {
+        vec2 dir = q / max( length( q ), 1e-5 );
+        vec2 off = dir * chromaPx / max( uResolution, vec2( 1.0 ) );
+        vec2 uvR = clamp( vUv + off, vec2( 0.0 ), vec2( 1.0 ) );
+        vec2 uvB = clamp( vUv - off, vec2( 0.0 ), vec2( 1.0 ) );
+        col = vec3( texture2D( tDiffuse, uvR ).r, texture2D( tDiffuse, vUv ).g, texture2D( tDiffuse, uvB ).b );
+      } else {
+        col = texture2D( tDiffuse, vUv ).rgb;
+      }
+      if (any(isnan(col)) || any(isinf(col))) col = vec3(0.0);
+      col = clamp(max(col, vec3(0.0)), vec3(0.0), vec3(65000.0));
+      float l = dot( col, LUMA );
+      // 필름 톤 좌표(0..1): 하이라이트를 1로 무르게 압축한 좌표에서 아주 완만한 S 커브를 건다
+      float lt = l / ( l + 1.0 );
+      float lc = lt + 0.06 * lt * ( 1.0 - lt ) * ( 2.0 * lt - 1.0 );
+      col *= lc / max( lt, 1e-4 );
+      // 분할 색조: 그림자는 맑은 청색, 하이라이트는 따뜻한 골드-화이트 (대비는 완만하게)
+      float wShadow = 1.0 - smoothstep( 0.04, 0.46, lt );
+      float wHigh = smoothstep( 0.54, 0.96, lt );
+      col *= mix( vec3( 1.0 ), vec3( 0.965, 0.995, 1.055 ), wShadow * 0.9 );
+      col *= mix( vec3( 1.0 ), vec3( 1.045, 1.012, 0.955 ), wHigh * 0.9 );
+      // 하늘의 깊은 코발트-청록: 청색 우세 픽셀만 아주 살짝 청록으로 기울인다
+      float blueDom = clamp( ( col.b - max( col.r, col.g ) ) / max( col.b, 1e-4 ), 0.0, 1.0 );
+      col.r *= 1.0 - 0.03 * blueDom;
+      col.g *= 1.0 + 0.035 * blueDom;
+      col.b *= 1.0 + 0.01 * blueDom;
+      // 채도 (기존 계약 유지)
+      float lq = dot( col, LUMA );
+      col = mix( vec3( lq ), col, uSat );
+      float base = clamp( dot( q, q ) * 1.15, 0.0, 1.0 );
+      float vig = clamp( 1.0 - pow( base, 1.25 ), 0.0, 1.0 );
+      col *= mix( 1.0, vig, uVignette );
+      // 미세 방사형 스피드 비네트와 줄무늬 (가장자리 15퍼센트에만)
+      if ( speed > 0.002 && edgeMask > 0.001 ) {
+        col *= 1.0 - 0.07 * speed * edgeMask;
+        float ang = atan( q.y, q.x );
+        float bin = floor( ang * 28.0 + 0.5 );
+        float st = hash21( vec2( bin, 4.7 ) );
+        col += vec3( 1.0, 0.97, 0.92 ) * ( speed * edgeMask * ( 0.010 + 0.020 * st ) );
+      }
+      // 아나모픽 태양 광륜: 태양을 정면으로 바라볼 때만 은은하게 피어난다
+      float sunVis = clamp( uSunScreen.z, 0.0, 1.0 );
+      if ( sunVis > 0.002 ) {
+        float aspect = uResolution.x / max( uResolution.y, 1.0 );
+        vec2 sd = vec2( ( vUv.x - uSunScreen.x ) * aspect, vUv.y - uSunScreen.y );
+        float halo = exp( -length( sd ) * 6.5 ) * 0.085;
+        float streak = exp( -abs( sd.y ) * 110.0 ) * exp( -abs( sd.x ) * 1.4 ) * 0.10;
+        float flareLine = exp( -abs( sd.y ) * 190.0 ) * exp( -abs( sd.x ) * 2.1 ) * 0.030;
+        vec3 warm = vec3( 1.0, 0.72, 0.44 );
+        vec3 cool = vec3( 0.46, 0.74, 1.0 );
+        vec3 glow = ( warm * ( halo + streak ) + cool * flareLine ) * sunVis;
+        // 최대 가산값 0.22 엄격 상한 (눈부심·하얀 날아감 방지)
+        glow = min( glow, vec3( 0.22 ) );
+        float peak = max( glow.r, max( glow.g, glow.b ) );
+        if ( peak > 0.22 ) glow *= 0.22 / max( peak, 1e-4 );
+        col += glow;
+      }
       if ( uGrain > 0.0 ) {
         float n = hash21( vUv * uResolution + vec2( uTime * 37.0, uTime * 11.0 ) ) - 0.5;
-        c *= 1.0 + n * uGrain;
+        col *= 1.0 + n * uGrain;
       }
-      gl_FragColor = vec4( c, 1.0 );
+      if (any(isnan(col)) || any(isinf(col))) col = vec3(0.0);
+      col = clamp(max(col, vec3(0.0)), vec3(0.0), vec3(65000.0));
+      gl_FragColor = vec4( col, 1.0 );
     }`,
 };
 
-// ---------------- 렌더 파이프라인 보조 함수 ----------------
-/** 월드의 태양 방향을 갱신한다. 다른 워커가 sunDir 를 아직 안 넣었을 수 있어 광원에서 역산하는 폴백을 둔다. */
+// 월드의 태양 방향을 읽는다 (없으면 광원 위치에서 역산한다)
 function readSunDir(world, out) {
   const sd = world && world.sunDir;
   if (sd && sd.isVector3 && sd.lengthSq() > 1e-8) { out.copy(sd).normalize(); return out; }
@@ -134,11 +171,11 @@ function readSunDir(world, out) {
     out.copy(sun.position).sub(sun.target.position);
     if (out.lengthSq() > 1e-8) return out.normalize();
   }
-  out.set(0.35, 0.64, 0.68).normalize();   // 기본: 남남동 + 40도 고도 근사
+  out.set(0.35, 0.64, 0.68).normalize();
   return out;
 }
 
-/** 하늘 메시를 찾는다(world.skyMesh 공개 API 우선, 없으면 씬에서 sunPosition 유니폼을 가진 메시). */
+// 하늘 메시를 찾는다 (공개 경로 우선, 없으면 유니폼으로 뒤진다)
 function findSkyObject(world, scene) {
   const cand = (world && (world.skyMesh || world.sky || world.skyDome)) || null;
   if (cand && cand.isObject3D) return cand;
@@ -151,7 +188,7 @@ function findSkyObject(world, scene) {
   return found;
 }
 
-/** 하늘 메시가 없을 때의 폴백: 하늘색 그라데이션 + 태양 원반(별도 애드온 없이 직접 만든다). */
+// 하늘이 없을 때 쓰는 간단 그라데이션 하늘 (측정과 굽기용 받침)
 function makeGradientSky(sunDir) {
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false, depthTest: false,
@@ -172,127 +209,169 @@ function makeGradientSky(sunDir) {
       uniform vec3 uSun; uniform vec3 uZenith; uniform vec3 uHorizon; uniform vec3 uGround; uniform vec3 uSunColor;
       varying vec3 vDir;
       void main() {
-        vec3 d = normalize( vDir );
-        float up = clamp( d.y, -1.0, 1.0 );
+        vec3 d0 = vDir / max( length( vDir ), 1e-4 );
+        float up = clamp( d0.y, -1.0, 1.0 );
         vec3 col = mix( uHorizon, uZenith, pow( clamp( up, 0.0, 1.0 ), 0.55 ) );
-        col = mix( col, uGround, smoothstep( 0.0, -0.12, up ) );
-        float s = max( dot( d, uSun ), 0.0 );
+        col = mix( col, uGround, 1.0 - smoothstep( -0.12, 0.0, up ) );
+        float s = max( dot( d0, uSun ), 0.0 );
         col += uSunColor * ( pow( s, 400.0 ) * 60.0 + pow( s, 8.0 ) * 0.35 );
         gl_FragColor = vec4( col, 1.0 );
       }`,
   });
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), mat);
-  mesh.scale.setScalar(1e5);   // 하늘은 카메라를 감싸기만 하면 된다
+  mesh.scale.setScalar(1e5);
   mesh.frustumCulled = false;
   return mesh;
 }
 
-/**
- * PMREM 용 별도 씬을 만든다.
- * 하늘 메시는 실제 하늘과 같은 재질(유니폼)을 공유하는 clone 을 원점에 두어,
- * 하늘이 거대하거나 카메라를 따라다니는 경우에도 큐브 카메라가 그 안에 들어오게 한다.
- * 원본의 스케일/회전은 그대로 두고 위치만 0 으로 맞춘다(스케일을 줄이면 구름 고도 같은
- * 월드 좌표 기반 효과가 왜곡되므로 건드리지 않고, 대신 fromScene 에 큰 far 를 넘긴다).
- */
-function buildEnvScene(world, scene, sunDir) {
-  const envScene = new THREE.Scene();
-  const src = findSkyObject(world, scene);
-  if (src) {
-    const sky = src.clone(true);
-    sky.visible = true;
-    sky.frustumCulled = false;
-    sky.position.set(0, 0, 0);
-    envScene.add(sky);
-  } else {
-    envScene.add(makeGradientSky(sunDir));
-  }
-  // 하반구 지면 반사판: 하늘만 구우면 아래에서 올라오는 반사가 없어 금속과 수면이 어색해진다.
-  // 색은 측정용(ENV_GROUND_MEASURE_COLOR)으로 만들고, PMREM 굽기 직전에 ENV_GROUND_COLOR 로 바꾼다.
-  const ground = new THREE.Mesh(
-    new THREE.CircleGeometry(20000, 24),
-    new THREE.MeshBasicMaterial({ color: ENV_GROUND_MEASURE_COLOR }),
-  );
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.y = -60;
-  envScene.add(ground);
-  return { envScene, hasSky: !!src, ground };
-}
-
-/** 하늘의 평균 선형 휘도를 측정한다(노출/블룸을 HDR 기준으로 맞추기 위해). 실패하면 0. */
-function measureSkyLum(renderer, envScene) {
-  const N = 16;
-  let rt = null, sum = 0, cnt = 0;
-  const prevRT = renderer.getRenderTarget();
-  try {
-    rt = new THREE.WebGLRenderTarget(N, N, { type: THREE.FloatType, depthBuffer: false, stencilBuffer: false });
-    const cam = new THREE.PerspectiveCamera(75, 1, 1, 2.0e6);
-    const buf = new Float32Array(N * N * 4);
-    // 태양 쪽과 반대쪽을 섞어 '전형적인 시야'의 하늘 평균을 잡는다
-    for (let i = 0; i < 4; i++) {
-      const a = i * Math.PI * 0.5;
-      cam.position.set(0, 0, 0);
-      cam.lookAt(Math.cos(a), 0.4, Math.sin(a));   // 지평선 위로 살짝
-      renderer.setRenderTarget(rt);
-      renderer.render(envScene, cam);
-      renderer.readRenderTargetPixels(rt, 0, 0, N, N, buf);
-      for (let k = 0; k < buf.length; k += 4) {
-        const L = 0.2126 * buf[k] + 0.7152 * buf[k + 1] + 0.0722 * buf[k + 2];
-        if (Number.isFinite(L) && L >= 0) { sum += L; cnt++; }
-      }
-    }
-  } catch (e) {
-    cnt = 0;   // FLOAT 렌더 타깃/리드백 미지원 환경 → 상수 폴백
-  } finally {
-    if (rt) rt.dispose();
-    renderer.setRenderTarget(prevRT);
-  }
-  return cnt > N * N * 2 ? sum / cnt : 0;
-}
-
-/**
- * three 의 Sky 셰이더 출력을 선형 HDR 로 되돌리는 래퍼를 world 의 하늘 재질에 건다.
- * 월드가 이미 걸어 둔 onBeforeCompile(지평선 안개 블렌드)은 그대로 보존하고 뒤에 덧붙인다.
- * uSkyLinExp=1, uSkyScale=1 이면 원본과 완전히 동일하므로 안전한 폴백이 된다.
- */
-function installSkyLinearize(world) {
+// 하늘을 물리 선형과 실제 크기 태양 원반으로 바꾼다 (기존 해킹은 모두 버린다)
+function installSkyPhysical(world) {
   const mesh = world && (world.skyMesh || world.sky);
   const mat = mesh && mesh.material;
   if (!mat || !mat.isShaderMaterial || !mat.uniforms || typeof mat.fragmentShader !== 'string') return null;
-  // 셰이더의 vSunfade/지수와 같은 식: 1/(1.2 + 1.2*sunfade), 낮에는 1/2.4
-  const sunY = world.sunDir ? world.sunDir.y : 0.6;
-  const sunfade = 1 - THREE.MathUtils.clamp(1 - Math.exp(sunY / 450000), 0, 1);
-  const invExp = 1.2 + 1.2 * sunfade;        // 인코딩 지수의 역(≈2.4)
-  const uExp = { value: 1 };
-  const uScale = { value: 1 };
-  mat.uniforms.uSkyLinExp = uExp;
-  mat.uniforms.uSkyScale = uScale;
-  mat.userData.skyLinearized = false;
+  if (mat.uniforms.turbidity) mat.uniforms.turbidity.value = 2.6;
+  if (mat.uniforms.rayleigh) mat.uniforms.rayleigh.value = 1.8;
+  if (mat.uniforms.mieCoefficient) mat.uniforms.mieCoefficient.value = 0.004;
+  if (mat.uniforms.mieDirectionalG) mat.uniforms.mieDirectionalG.value = 0.80;
+  const uSkyGain = { value: 1 };
+  const uSunAngR = { value: SUN_ANG_RADIUS };
+  const uSunDiskOn = { value: 1 };
+  const uSunDiskL = { value: SUN_DISK_L };
+  mat.uniforms.uSkyGain = uSkyGain;
+  mat.uniforms.uSunAngR = uSunAngR;
+  mat.uniforms.uSunDiskOn = uSunDiskOn;
+  mat.uniforms.uSunDiskL = uSunDiskL;
+  if (!mat.userData) mat.userData = {};
+  mat.userData.skyPhysical = false;
   const prev = mat.onBeforeCompile;
   mat.onBeforeCompile = function (sh, r) {
     if (prev) prev.call(this, sh, r);
-    const src = sh.fragmentShader;
-    sh.fragmentShader = src
-      .replace('uniform float mieDirectionalG;', 'uniform float mieDirectionalG;\nuniform float uSkyLinExp;\nuniform float uSkyScale;')
-      .replace('gl_FragColor = vec4( retColor, 1.0 );', 'gl_FragColor = vec4( pow( max( retColor, vec3( 0.0 ) ), vec3( uSkyLinExp ) ) * uSkyScale, 1.0 );');
-    mat.userData.skyLinearized = sh.fragmentShader !== src && sh.fragmentShader.indexOf('uSkyLinExp') !== -1;
-    if (mat.userData.skyLinearized && sh.uniforms) { sh.uniforms.uSkyLinExp = uExp; sh.uniforms.uSkyScale = uScale; }
+    let src = sh.fragmentShader;
+    if (src.indexOf('uSkyGain') === -1) {
+      src = src.replace(
+        'uniform float mieDirectionalG;',
+        'uniform float mieDirectionalG;\nuniform float uSkyGain;\nuniform float uSunAngR;\nuniform float uSunDiskOn;\nuniform float uSunDiskL;'
+      );
+    }
+    if (src.indexOf('vSunE * 19000.0') !== -1) {
+      src = src.split('L0 += ( vSunE * 19000.0 * Fex ) * sundisk;').join('');
+      src = src.replace(/L0\s*\+=\s*\(\s*vSunE\s*[^;]*sundisk\s*;/g, '');
+    }
+    const target = 'gl_FragColor = vec4( retColor, 1.0 );';
+    const repl = [
+      'vec3 skyLin = texColor * uSkyGain;',
+      'vec3 sN = normalize(vSunDirection);',
+      'float ang = (dot(direction, sN) > 0.0) ? length(cross(direction, sN)) : 1.0;',
+      'float rS = ang / uSunAngR;',
+      'float aa = fwidth(rS) + 1e-4;',
+      'float disk = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rS);',
+      'float limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - rS * rS, 0.0)));',
+      'vec3 tint = Fex / max(max(Fex.r, max(Fex.g, Fex.b)), 1e-4);',
+      'skyLin += uSunDiskOn * uSunDiskL * tint * limb * disk;',
+      'gl_FragColor = vec4(min(skyLin, vec3(256.0)), 1.0);'
+    ].join('\n');
+    const uniformOk = src.indexOf('uniform float uSunAngR;') !== -1;
+    let patched = false;
+    if (src.indexOf(target) !== -1) {
+      src = src.split(target).join(repl);
+      patched = true;
+    }
+    sh.fragmentShader = src;
+    mat.userData.skyPhysical = sh.fragmentShader.indexOf('uSkyGain') !== -1
+      && sh.fragmentShader.indexOf('uSunDiskOn') !== -1;
+    if (!patched || !uniformOk) console.warn('[gfx] Sky 셰이더 패치 실패, 기본 폴백 사용');
+    if (sh.uniforms) {
+      sh.uniforms.uSkyGain = uSkyGain;
+      sh.uniforms.uSunAngR = uSunAngR;
+      sh.uniforms.uSunDiskOn = uSunDiskOn;
+      sh.uniforms.uSunDiskL = uSunDiskL;
+    }
   };
   mat.needsUpdate = true;
-  return { uExp, uScale, invExp, ok: () => mat.userData.skyLinearized === true };
+  return {
+    uSkyGain, uSunAngR, uSunDiskOn, uSunDiskL,
+    ok: () => mat.userData.skyPhysical === true,
+  };
+}
+
+// 블룸을 차감형 부드러운 무릎 필터로 바꾼다
+function installBloomSoftKnee(bloom) {
+  const m = bloom && bloom.materialHighPassFilter;
+  if (!m || !m.fragmentShader || m.userData.softKnee) return;
+  m.fragmentShader = [
+    'uniform sampler2D tDiffuse;',
+    'uniform float luminosityThreshold;',
+    'uniform float smoothWidth;',
+    'varying vec2 vUv;',
+    'void main() {',
+    '  vec4 texel = texture2D( tDiffuse, vUv );',
+    '  vec3 c = min( texel.rgb, vec3( 64.0 ) );',
+    '  float l = max( c.r, max( c.g, c.b ) );',
+    '  float knee = max( smoothWidth, 1e-4 );',
+    '  float s = clamp( l - luminosityThreshold + knee, 0.0, 2.0 * knee );',
+    '  s = s * s / ( 4.0 * knee + 1e-5 );',
+    '  float w = max( s, l - luminosityThreshold ) / max( l, 1e-5 );',
+    '  gl_FragColor = vec4( c * w, texel.a );',
+    '}',
+  ].join('\n');
+  m.needsUpdate = true;
+  m.userData.softKnee = true;
+}
+
+// 블룸 임계값과 무릎 너비를 함께 넣는다
+function setBloomThreshold(bloom, t) {
+  const m = bloom.materialHighPassFilter;
+  bloom.threshold = t;
+  const us = (m && m.uniforms) || (bloom.highPassUniforms) || null;
+  if (us) {
+    if (us.luminosityThreshold) us.luminosityThreshold.value = t;
+    if (us.smoothWidth) us.smoothWidth.value = 0.5 * t;
+  }
 }
 
 const $ = (id) => document.getElementById(id);
-const setLoad = (t, p) => { $('load-text').textContent = t; $('load-bar').style.width = p + '%'; };
-const nextFrame = () => new Promise((r) => setTimeout(r, 30));   // 백그라운드 탭에서도 진행되도록 rAF 대신 타이머
+const _elCache = new Map();
+const $c = (id) => {
+  let el = _elCache.get(id);
+  if (!el) { el = document.getElementById(id); if (el) _elCache.set(id, el); }
+  return el;
+};
+const setLoad = (t, p) => { $c('load-text').textContent = t; $c('load-bar').style.width = p + '%'; };
+// 프레임 양보로 로딩 중 화면 멈춤을 막는 작은 유틸 모음
+const yieldFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+async function runBudget(gen, onProg, budgetMs = 8) {
+  let start = performance.now();
+  let cur = gen.next();
+  while (!cur.done) {
+    if (typeof cur.value === 'number' && onProg) {
+      try { onProg(cur.value); } catch (err) { /* 진행 콜백 오류 무시 */ }
+    }
+    if (performance.now() - start >= budgetMs) {
+      await yieldFrame();
+      start = performance.now();
+    }
+    cur = gen.next();
+  }
+  return cur.value;
+}
+function runSync(gen) {
+  let cur = gen.next();
+  while (!cur.done) cur = gen.next();
+  return cur.value;
+}
 
 async function boot() {
+  installShaderGuards();
+  const tmParam = (new URLSearchParams(location.search).get('tm') || 'agx').toLowerCase();
+  const useAces = tmParam === 'aces';
+  const useNeutral = tmParam === 'neutral';
+
   const renderer = new THREE.WebGLRenderer({ antialias: false, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
-  // 캔버스 색공간은 sRGB. 다만 씬은 선형 HDR 렌더 타깃에 그려지고, three 는 렌더 타깃으로 그릴 때
-  // 톤매핑과 출력 색공간 변환을 생략한다(WebGLPrograms: currentRenderTarget !== null → NoToneMapping / LinearSRGB).
-  // 따라서 ACES 톤매핑과 sRGB 인코딩은 마지막 OutputPass 에서 정확히 한 번만 일어난다.
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = EXPOSURE_FALLBACK;   // 하늘 휘도 측정 후 재계산한다
+  if (useAces) renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  else if (useNeutral && THREE.NeutralToneMapping !== undefined) renderer.toneMapping = THREE.NeutralToneMapping;
+  else renderer.toneMapping = THREE.AgXToneMapping;
+  renderer.toneMappingExposure = 1.0;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.shadowMap.enabled = true;
@@ -302,163 +381,306 @@ async function boot() {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 600000);
 
-  // 후처리: 반정밀도 HDR + MSAA 렌더 타깃.
-  // samples 는 품질 단계별로 applyQuality 에서 바꾼다(0 이면 FXAA 로 안티앨리어싱).
   const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
     type: THREE.HalfFloatType, samples: 4, depthBuffer: true, stencilBuffer: false,
   });
   const composer = new EffectComposer(renderer, rt);
   composer.addPass(new RenderPass(scene, camera));
 
-  // 블룸: 임계값/세기는 측정한 하늘 휘도 기준으로 잡는다(아래 calibrate 에서 덮어쓴다)
-  const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.55, BLOOM_RADIUS, BLOOM_THRESHOLD_FALLBACK);
-  bloom.highPassUniforms.smoothWidth.value = BLOOM_SMOOTH;   // 임계값 무릎을 넓게 → 깜빡임/밴딩 완화
+  const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.32, 0.4, LIGHT.bloomT);
+  installBloomSoftKnee(bloom);
   composer.addPass(bloom);
-  // SSAO/GTAO 는 넣지 않는다: 지형 음영은 지형 메시가 미리 구워 두고(vShade), 비행 중에는 화면 대부분이
-  // 하늘/먼 지형이라 비용 대비 이득이 없다(공통 브리프 4번 성능 예산).
 
   const grade = new ShaderPass(GradeShader);
+  grade.uniforms.uSat.value = useAces ? 1.0 : 1.06;
   composer.addPass(grade);
 
-  const output = new OutputPass();   // 톤매핑 + sRGB 변환 (여기가 유일한 지점)
+  const output = new OutputPass();
   composer.addPass(output);
 
-  const fxaa = new ShaderPass(FXAAShader);   // MSAA 가 없는 단계(low)에서만 켠다
+  const fxaa = new ShaderPass(FXAAShader);
   fxaa.enabled = false;
   composer.addPass(fxaa);
 
-  // ---------------- 환경맵(하늘 PMREM) 상태 ----------------
-  let envRT = null, envReady = false, skyLum = 0;
+  // 환경맵과 하늘 측정 상태
+  let envRT = null, envReady = false, skyLumTarget = 0.16;
   const envSun = new THREE.Vector3(0, 1, 0);
   const sunDirCur = new THREE.Vector3(0, 1, 0);
-  let shadowTexel = (2 * SHADOW_HALF) / 2048;
-  // 하늘 선형화 상태(부팅 시 skyLum/skyScale 이 채워진다)
-  let skyLin = null, skyScale = 1;
+  let shadowTexel = (2 * 40) / 2048;
+  let shadowHalfCur = 40;
+  let skyCtl = null;
+  let qualityKey = null;
 
-  /** 하늘 휘도 기준으로 노출과 블룸 임계값을 다시 계산한다. */
-  const calibrateHDR = () => {
-    const lum = skyLum;
-    const exposure = lum > 1e-4 ? THREE.MathUtils.clamp(EXPOSURE_K / lum, EXPOSURE_MIN, EXPOSURE_MAX) : EXPOSURE_FALLBACK;
-    renderer.toneMappingExposure = exposure;
-    bloom.threshold = lum > 1e-4
-      ? THREE.MathUtils.clamp(lum * BLOOM_THRESHOLD_MULT, BLOOM_THRESHOLD_MIN, BLOOM_THRESHOLD_MAX)
-      : BLOOM_THRESHOLD_FALLBACK;
-    console.info(`[gfx] 하늘 평균 휘도 ${lum.toFixed(3)} → 노출 ${exposure.toFixed(3)}, 블룸 임계 ${bloom.threshold.toFixed(2)}`);
-  };
-
-  /**
-   * 하늘에서 환경맵을 굽는다. 태양 방향이 그대로면 다시 굽지 않고(1회 생성),
-   * 품질 변경과는 무관하다(해상도/샘플 수만 바뀌므로 재생성 불필요).
-   */
-  const rebuildEnvironment = (force = false) => {
-    readSunDir(world, sunDirCur);
-    if (envReady && !force && sunDirCur.dot(envSun) > 0.99995) return;
-    const { envScene, hasSky, ground } = buildEnvScene(world, scene, sunDirCur);
-    // (1) 원본(표시 인코딩된) 하늘의 평균 휘도. 이 값이 노출·블룸 임계값·지면 밝기의 기준이 된다
-    if (skyLin) { skyLin.uExp.value = 1; skyLin.uScale.value = 1; }
-    skyLum = measureSkyLum(renderer, envScene);
-    // (2) 선형으로 되돌린 하늘의 평균을 재고, 평균 휘도가 (1)과 같아지도록 스케일을 상쇄한다.
-    //     → 노출/블룸/지면 밝기는 그대로 두고 하늘의 채도와 계조만 정상화된다
-    skyScale = 1;
-    if (skyLin && skyLum > 1e-4) {
-      skyLin.uExp.value = skyLin.invExp;
-      const linLum = measureSkyLum(renderer, envScene);
-      if (skyLin.ok() && linLum > 1e-4 && Number.isFinite(linLum)) {
-        skyScale = THREE.MathUtils.clamp(skyLum / linLum, 0.02, 1);
-        skyLin.uScale.value = skyScale;
-        console.info(`[gfx] 하늘 선형화 적용: 지수 ${skyLin.invExp.toFixed(2)}, 스케일 ${skyScale.toFixed(3)} (평균 휘도 유지)`);
-      } else {
-        skyLin.uExp.value = 1;   // 패치 미적용/측정 실패 → 기존 동작 유지
-        console.info('[gfx] 하늘 선형화 미적용(셰이더 패치 실패) — 기존 동작 유지');
+  // 하늘 측정용 단일 아틀라스 (여러 방향을 한 번에 그려 한 번만 읽는다)
+  const ATLAS_TILE = 64, ATLAS_COLS = 8, ATLAS_ROWS = 8;
+  const ATLAS_SIZE = ATLAS_TILE * ATLAS_COLS;
+  const atlasRT = new THREE.WebGLRenderTarget(ATLAS_SIZE, ATLAS_SIZE, { type: THREE.FloatType, depthBuffer: false, stencilBuffer: false });
+  const atlasBuf = new Float32Array(ATLAS_SIZE * ATLAS_SIZE * 4);
+  const measCam = new THREE.PerspectiveCamera(60, 1, 1, 2.0e6);
+  const measScene = new THREE.Scene();
+  let envBuilding = false;
+  let lastEnvBake = 0;
+  // 아틀라스 한 타일 평균색 (가장자리 번짐을 피해 안쪽만 읽는다)
+  function tileMean(tile) {
+    const col = tile % ATLAS_COLS, row = Math.floor(tile / ATLAS_COLS) % ATLAS_ROWS;
+    const x0 = col * ATLAS_TILE + 4, y0 = row * ATLAS_TILE + 4;
+    const x1 = (col + 1) * ATLAS_TILE - 4, y1 = (row + 1) * ATLAS_TILE - 4;
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const k = (y * ATLAS_SIZE + x) * 4;
+        const cr = atlasBuf[k], cg = atlasBuf[k + 1], cb = atlasBuf[k + 2];
+        if (!Number.isFinite(cr + cg + cb)) continue;
+        r += Math.max(cr, 0); g += Math.max(cg, 0); b += Math.max(cb, 0); n++;
       }
     }
-    // (3) 측정이 끝난 뒤에야 하반구를 '햇빛 받은 지면' 휘도로 올린다.
-    //     측정(1)(2)은 예전 색으로 했으므로 skyLum·노출·블룸 임계값은 수정 전과 완전히 같다.
-    //     이 색은 PMREM 하반구에만 들어가므로 지형(법선 +Y 는 하반구를 코사인 가중 0 으로 받는다)
-    //     과 지평선 위 하늘의 화면 모습도 바뀌지 않는다.
-    if (ground) ground.material.color.setHex(ENV_GROUND_COLOR);
+    if (!n) return new THREE.Color(0, 0, 0);
+    return new THREE.Color(r / n, g / n, b / n);
+  }
+  // 방향 목록을 아틀라스 타일에 나눠 그리고 한 번만 읽는다
+  async function renderAtlasTiles(dirs) {
+    const prev = renderer.getRenderTarget();
+    for (let k = 0; k < dirs.length; k++) {
+      const d = dirs[k];
+      const col = k % ATLAS_COLS, row = Math.floor(k / ATLAS_COLS) % ATLAS_ROWS;
+      measCam.position.set(0, 0, 0);
+      measCam.lookAt(d.x, d.y, d.z);
+      measCam.updateMatrixWorld();
+      // 렌더러 뷰포트는 화면 배율을 곱하므로 대상 자체의 영역을 쓴다
+      atlasRT.viewport.set(col * ATLAS_TILE, row * ATLAS_TILE, ATLAS_TILE, ATLAS_TILE);
+      atlasRT.scissor.set(col * ATLAS_TILE, row * ATLAS_TILE, ATLAS_TILE, ATLAS_TILE);
+      atlasRT.scissorTest = true;
+      renderer.setRenderTarget(atlasRT);
+      renderer.render(measScene, measCam);
+    }
+    atlasRT.scissorTest = false;
+    if (renderer.readRenderTargetPixelsAsync) {
+      await renderer.readRenderTargetPixelsAsync(atlasRT, 0, 0, ATLAS_SIZE, ATLAS_SIZE, atlasBuf);
+    } else {
+      renderer.readRenderTargetPixels(atlasRT, 0, 0, ATLAS_SIZE, ATLAS_SIZE, atlasBuf);
+    }
+    renderer.setRenderTarget(prev);
+  }
+
+  // 윗반구 방향들을 골고루 뽑아 코사인 가중 평균을 잰다 (아틀라스 일괄 측정)
+  async function measureHemisphereMean() {
+    const dirs = [];
+    const count = 48;
+    for (let i = 0; i < count; i++) {
+      const t = (i + 0.5) / count;
+      const y = 1 - t * 0.98;
+      const rr = Math.sqrt(Math.max(1 - y * y, 0));
+      const ph = i * 2.399963;
+      dirs.push(new THREE.Vector3(Math.cos(ph) * rr, y, Math.sin(ph) * rr));
+    }
+    await renderAtlasTiles(dirs);
+    let sr = 0, sg = 0, sb = 0, wsum = 0;
+    for (let i = 0; i < dirs.length; i++) {
+      const c = tileMean(i);
+      const w = Math.max(dirs[i].y, 0);
+      sr += c.r * w; sg += c.g * w; sb += c.b * w; wsum += w;
+    }
+    if (!(wsum > 1e-6)) return new THREE.Color(0, 0, 0);
+    return new THREE.Color(sr / wsum, sg / wsum, sb / wsum);
+  }
+
+  function lumOf(c) { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; }
+
+  // 환경맵을 굽는 별도 장면을 만든다
+  function buildEnvScene(world, sunDir) {
+    const envScene = new THREE.Scene();
+    const src = findSkyObject(world, scene);
+    let skyClone = null;
+    if (src) {
+      skyClone = src.clone(true);
+      skyClone.visible = true;
+      skyClone.frustumCulled = false;
+      skyClone.position.set(0, 0, 0);
+      envScene.add(skyClone);
+    } else {
+      envScene.add(makeGradientSky(sunDir));
+    }
+    // 첫 인자는 반드시 지오메트리여야 한다. Material 을 첫 인자로 넘기면 Mesh 생성자의
+    // updateMorphTargets() 가 Object.keys(material.morphAttributes) 를 호출해
+    // "Cannot convert undefined or null to object" 로 부팅이 죽는다(생성 후 .geometry 대입은 늦다).
+    const ground = new THREE.Mesh(
+      new THREE.CircleGeometry(20000, 24),
+      new THREE.MeshBasicMaterial({ color: 0xffffff }),
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -60;
+    envScene.add(ground);
+    return { envScene, hasSky: !!src, ground };
+  }
+
+  // 하늘과 노출과 블룸을 물리 기준으로 다시 맞춘다 (아틀라스 일괄 측정)
+  const rebuildEnvironment = async (force = false) => {
+    if (envBuilding) return null;
+    readSunDir(world, sunDirCur);
+    if (envReady && !force && sunDirCur.dot(envSun) > 0.99995) return null;
+    const now = performance.now();
+    if (lastEnvBake > 0 && now - lastEnvBake < 2000) return null;
+    envBuilding = true;
+    try {
+      const { envScene, hasSky, ground } = buildEnvScene(world, sunDirCur);
+      // 측정 장면에는 하늘만 담는다 (땅은 가린다)
+      measScene.clear();
+      const srcSky = findSkyObject(world, scene);
+      if (srcSky) {
+      const m = srcSky.clone(true);
+      m.position.set(0, 0, 0);
+      m.frustumCulled = false;
+      measScene.add(m);
+    } else {
+      measScene.add(makeGradientSky(sunDirCur));
+    }
+    // 태양 원반을 끄고 이득을 1로 둔 채 윗반구 평균을 잰다
+    if (skyCtl) { skyCtl.uSunDiskOn.value = 0; skyCtl.uSkyGain.value = 1; }
+    const measured = await measureHemisphereMean();
+    const measuredLum = Math.max(lumOf(measured), 1e-5);
+    const se = Math.max(sunDirCur.y, 0.02);
+    const target = (SKY_IRR_RATIO * SUN_E * se) / Math.PI;
+    skyLumTarget = target;
+    const gain = target / measuredLum;
+    if (skyCtl) skyCtl.uSkyGain.value = Number.isFinite(gain) && gain > 0 ? gain : 1;
+    // 지평선 높낮이의 태양 쪽과 반대쪽 밝기를 잰다 (같은 아틀라스에 이어 그려 한 번만 읽는다)
+    const elH = (2.5 * Math.PI) / 180;
+    const az = new THREE.Vector3(sunDirCur.x, 0, sunDirCur.z);
+    if (az.lengthSq() < 1e-8) az.set(0, 0, 1);
+    az.normalize();
+    const dirSun = new THREE.Vector3(az.x * Math.cos(elH), Math.sin(elH), az.z * Math.cos(elH)).normalize();
+    const dirAnti = new THREE.Vector3(-az.x * Math.cos(elH), Math.sin(elH), -az.z * Math.cos(elH)).normalize();
+    await renderAtlasTiles([dirSun, dirAnti]);
+    const cSun = tileMean(0);
+    const cAnti = tileMean(1);
+    LIGHT.skyHorizonSun.copy(cSun);
+    LIGHT.skyHorizonAnti.copy(cAnti);
+    LIGHT.skyMean = target;
+    LIGHT.skyIrrH = SKY_IRR_RATIO * SUN_E * se;
+    if (world.setAtmosphere) world.setAtmosphere(LIGHT);
+    // 하반구 땅 색 (햇빛 받은 땅의 되반사, 올리브 빛)
+    const gl = ((SUN_E * se + LIGHT.skyIrrH) * 0.13) / Math.PI;
+    LIGHT.groundL.setRGB(gl, gl * 1.08, gl * 0.78);
+    ground.material.color.copy(LIGHT.groundL);
+    // 태양을 뺀 채로 환경맵을 굽고 바로 되돌린다 (이중 태양 방지)
+    if (skyCtl) skyCtl.uSunDiskOn.value = 0;
     const pmrem = new THREE.PMREMGenerator(renderer);
     if (pmrem.compileCubemapShader) pmrem.compileCubemapShader();
-    // near/far: 하늘 메시의 스케일(수십만 단위)을 잘라내지 않도록 far 를 크게 준다.
-    // 기본 far(100)로는 거대한 하늘 돔이 전부 클리핑되어 환경맵이 검게 나온다.
     const baked = pmrem.fromScene(envScene, ENV_SIGMA, 1, 2.0e6);
     pmrem.dispose();
-    // 임시 씬에서 새로 만든 것만 정리한다(하늘 clone 은 원본의 지오메트리/재질을 공유하므로 건드리지 않는다)
-    if (ground) { ground.geometry.dispose(); ground.material.dispose(); }
+    if (skyCtl) skyCtl.uSunDiskOn.value = 1;
+    ground.geometry.dispose();
+    ground.material.dispose();
     if (envRT) envRT.dispose();
     envRT = baked;
     scene.environment = baked.texture;
     scene.environmentIntensity = ENV_INTENSITY;
+    LIGHT.envTex = baked.texture;
+    syncEnvMaterials(LIGHT.envTex);
     envSun.copy(sunDirCur);
     envReady = true;
-    calibrateHDR();
-    window.__gfx = {
-      skyLum, exposure: renderer.toneMappingExposure, bloomThreshold: bloom.threshold,
-      env: envReady, envSource: hasSky ? 'skyMesh' : 'gradient', envIntensity: ENV_INTENSITY,
-      envGround: ENV_GROUND_COLOR,
-      skyLinear: !!(skyLin && skyLin.ok() && skyLin.uExp.value !== 1), skyLinearExp: skyLin ? skyLin.invExp : 1, skyScale,
-      passes: composer.passes.map((p) => p.constructor.name), toneMapping: 'ACESFilmic', outputColorSpace: 'srgb',
-    };
-    return baked;
+    // 노출과 블룸을 하늘 기준으로 맞춘다
+    const base = 0.36 / Math.max(target, 1e-4);
+    // ACES 톤매핑은 내부에서 이미 / 0.6을 적용하므로 노출 계산에서는 * 0.6으로 되돌린다
+    const adj = useAces ? base * 0.6 : base;
+    const exposure = THREE.MathUtils.clamp(adj, EXPOSURE_MIN, EXPOSURE_MAX);
+    renderer.toneMappingExposure = exposure;
+    LIGHT.exposure = exposure;
+    const T = BLOOM_T_MULT * target;
+    LIGHT.bloomT = T;
+    setBloomThreshold(bloom, T);
+    window.__gfx = window.__gfx || {};
+    Object.assign(window.__gfx, {
+      skyMean: target, exposure, bloomT: T,
+      skyHorizonSun: [cSun.r, cSun.g, cSun.b],
+      skyHorizonAnti: [cAnti.r, cAnti.g, cAnti.b],
+      env: envReady, envSource: hasSky ? 'skyMesh' : 'gradient',
+      quality: qualityKey, toneMapping: useAces ? 'ACESFilmic' : (useNeutral ? 'Neutral' : 'AgX'),
+    });
+      lastEnvBake = performance.now();
+      return baked;
+    } finally {
+      envBuilding = false;
+    }
   };
 
+  const bootT0 = performance.now();
+  const bootMs = {};
+  const markBoot = (key) => { bootMs[key] = Math.round(performance.now() - bootT0); };
+
   setLoad('지형 생성 중 (120 km × 120 km)…', 20);
-  await nextFrame();
+  await yieldFrame();
   await preloadF15();
-  const world = new World(scene, renderer);
-  if (SKY_LINEARIZE) skyLin = installSkyLinearize(world);   // 환경맵 굽기 전에 하늘 재질을 선형화 모드로
-  rebuildEnvironment(true);   // 하늘/태양 방향이 확정된 직후 1회 생성(이때 스케일까지 자동 상쇄)
+  markBoot('기체 미리읽기');
+  const world = new World(scene, renderer, { deferred: true });
+  await world.build((p, label) => setLoad(label, 20 + p * 50));
+  markBoot('땅 만들기');
+  skyCtl = installSkyPhysical(world);
+  // 지형과 바다는 개별 세기를 등록하지 않고 장면 ENV_INTENSITY(1.0)를 그대로 쓴다
+  await rebuildEnvironment(true);
+  markBoot('하늘 맞추기');
+
   setLoad('기체와 시스템 초기화 중…', 75);
-  await nextFrame();
+  await yieldFrame();
 
   const effects = new Effects(scene);
+  await yieldFrame();
   const audio = new AudioSys();
+  await yieldFrame();
   const weapons = new Weapons(scene, effects, audio);
+  await yieldFrame();
   const hud = new HUD($('hud'));
+  await yieldFrame();
   const input = new Input(renderer.domElement);
+  await yieldFrame();
   const game = new Game({ scene, camera, renderer, world, hud, audio, input, effects, weapons });
+  await yieldFrame();
+  markBoot('체계 만들기');
 
-  // 계류장의 정적 F-15 (장식)
+  // 계류장의 정적 기체 (장식, 한 대씩 나눠 올린다)
+  const parked = [];
   const dummy = { surf: { de: 0, da: 0, dr: 0 }, flapPos: 0, gearPos: 1, sbPos: 0, steer: 0, gearContact: [0.1, 0.13, 0.13], engines: [{ ab: 0, n: 0, nozzle: 0.5 }, { ab: 0, n: 0, nozzle: 0.5 }] };
   for (let i = 0; i < 4; i++) {
     const m = buildF15({ cockpit: false });
     m.position.set(330, BASE_ELEV + 2.2 - 0.13, -150 + i * 70);
-    m.rotation.y = Math.PI / 2;   // 활주로(서쪽)를 향함
+    m.rotation.y = Math.PI / 2;
     m.userData.update(dummy, 0, { stores: { aim9: i % 2 ? 4 : 0, aim120: i % 2 ? 4 : 0 }, lights: false });
     m.userData.parts.pilotGroup.visible = false;
     scene.add(m);
+    parked.push(m);
+    await yieldFrame();
   }
+  markBoot('주기 기체');
+  if (world.bakeStaticShadows) world.bakeStaticShadows(parked);
+  markBoot('그림자 굽기');
 
-  // ---------------- 그림자: 플레이어 주변에 촘촘히 맞춘다 ----------------
+  // 그림자 품질을 맞춘다 (해상도 변경은 그림자맵을 새로 만든다)
   const applyShadowQuality = (q) => {
     const sun = world.sun;
-    if (!sun || !sun.shadow) return;   // 월드가 광원을 안 만들었으면 조용히 건너뛴다
+    if (!sun || !sun.shadow) return;
     const sh = sun.shadow;
     if (sh.mapSize.x !== q.shadow) {
       sh.mapSize.set(q.shadow, q.shadow);
-      if (sh.map) { sh.map.dispose(); sh.map = null; }   // 해상도 변경은 그림자 맵 재할당 필요
+      if (sh.map) { sh.map.dispose(); sh.map = null; }
     }
     const sc = sh.camera;
-    sc.left = -SHADOW_HALF; sc.right = SHADOW_HALF; sc.top = SHADOW_HALF; sc.bottom = -SHADOW_HALF;
-    // near/far 를 초점 주변으로 좁혀 깊이 정밀도를 올린다(아크네의 근본 원인은 깊이 범위 과다)
+    sc.left = -shadowHalfCur; sc.right = shadowHalfCur; sc.top = shadowHalfCur; sc.bottom = -shadowHalfCur;
     sc.near = Math.max(1, SHADOW_DIST - SHADOW_RANGE);
     sc.far = SHADOW_DIST + SHADOW_RANGE;
     sc.updateProjectionMatrix();
-    shadowTexel = (2 * SHADOW_HALF) / q.shadow;
-    // 바이어스는 텍셀 크기에 맞춰 잡는다(과하면 그림자가 떠 보이고, 모자라면 자기그림자 줄무늬).
-    // normalBias 상한은 얇은 날개/조종석 틀이 들뜨지 않도록 둔다
+    shadowTexel = (2 * shadowHalfCur) / q.shadow;
     sh.bias = SHADOW_BIAS;
     sh.normalBias = THREE.MathUtils.clamp(shadowTexel * NORMAL_BIAS_TEXELS, 0.015, 0.08);
   };
 
-  // 텍셀 스냅: 그림자 카메라 위치를 텍셀 격자에 맞춰 이동 시 가장자리 깜빡임을 없앤다
+  // 그림자 카메라를 격자에 맞춰 가장자리 떨림을 줄인다
   const _lm = new THREE.Matrix4(), _lr = new THREE.Vector3(), _lu = new THREE.Vector3();
   const _focus = new THREE.Vector3(), _sunPos = new THREE.Vector3();
   const fitSunShadow = (focus, sunDirV) => {
     const sun = world.sun;
     if (!sun || !sun.shadow || !focus || !focus.isVector3) return;
     _sunPos.copy(focus).addScaledVector(sunDirV, SHADOW_DIST);
-    _lm.lookAt(_sunPos, focus, UP_Y);              // 그림자 카메라의 right/up 기저
+    _lm.lookAt(_sunPos, focus, UP_Y);
     _lr.setFromMatrixColumn(_lm, 0);
     _lu.setFromMatrixColumn(_lm, 1);
     const a = focus.dot(_lr), b = focus.dot(_lu);
@@ -471,54 +693,130 @@ async function boot() {
     sun.updateMatrixWorld();
   };
 
+  // 상황에 따라 그림자 범위를 바꾼다
+  function pickShadowHalf(focus) {
+    const camD = (focus && focus.isVector3) ? camera.position.distanceTo(focus) : 1e9;
+    if (camD < 30) return 25;
+    let agl = 1e9;
+    try {
+      if (focus && focus.isVector3 && world.terrainHeight) {
+        agl = focus.y - world.terrainHeight(focus.x, focus.z);
+      }
+    } catch { agl = 1e9; }
+    let camAgl = 1e9;
+    try {
+      if (world.terrainHeight) camAgl = camera.position.y - world.terrainHeight(camera.position.x, camera.position.z);
+    } catch { camAgl = 1e9; }
+    if (Math.min(agl, camAgl) < 50) return 60;
+    return 40;
+  }
+
   let quality = null;
+  const DPROF = { low: 1, medium: 1.25, high: 1.5, ultra: 2 };
   const applyQuality = (key) => {
     quality = QUALITY[key] || QUALITY.high;
+    qualityKey = QUALITY[key] ? key : 'high';
+    LIGHT.quality = qualityKey;
     renderer.setPixelRatio(quality.pr);
-    composer.setPixelRatio(quality.pr);   // 패스 해상도 = 창 크기 x pr (resize 에서 setSize 로 반영)
+    composer.setPixelRatio(quality.pr);
     bloom.enabled = quality.bloom > 0;
     bloom.strength = quality.bloom;
-    // MSAA 샘플 수는 생성 후 바꿀 수 없어 타깃을 폐기 후 재할당한다
     for (const t of [composer.renderTarget1, composer.renderTarget2]) {
       if (t.samples !== quality.msaa) { t.samples = quality.msaa; t.dispose(); }
     }
-    fxaa.enabled = quality.msaa === 0;   // MSAA 가 없는 단계만 FXAA
-    grade.uniforms.uGrain.value = quality.grain * GRAIN_AMPLITUDE;
+    fxaa.enabled = quality.msaa === 0;
+    grade.uniforms.uGrain.value = quality.grain * GRAIN_AMP;
     applyShadowQuality(quality);
+    if (world.setQuality) world.setQuality(qualityKey);
+    if (typeof hud !== 'undefined' && hud) {
+      hud.maxDpr = DPROF[qualityKey] || 1.5;
+      if (typeof hud.resize === 'function') hud.resize(window.innerWidth, window.innerHeight);
+    }
     resize();
-    if (window.__gfx) Object.assign(window.__gfx, { quality: key, msaa: quality.msaa, shadowMapSize: quality.shadow, bloomStrength: quality.bloom, fxaa: fxaa.enabled });
+    if (window.__gfx) Object.assign(window.__gfx, { quality: qualityKey, exposure: renderer.toneMappingExposure, msaa: quality.msaa, shadowMapSize: quality.shadow, bloomStrength: quality.bloom, fxaa: fxaa.enabled });
   };
   const resize = () => {
     const w = window.innerWidth, h = window.innerHeight;
     renderer.setSize(w, h);
-    composer.setSize(w, h);   // pixelRatio 는 applyQuality 가 설정한 값을 쓴다(패스 해상도도 함께 갱신됨)
+    composer.setSize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
-    // 픽셀 단위 해상도를 쓰는 패스 유니폼(그레인/ FXAA 텍셀 크기)을 같이 맞춘다
     const pr = renderer.getPixelRatio();
     const bw = Math.max(1, Math.round(w * pr)), bh = Math.max(1, Math.round(h * pr));
     grade.uniforms.uResolution.value.set(bw, bh);
-    fxaa.uniforms.resolution.value.set(1 / bw, 1 / bh);
+    if (fxaa.uniforms && fxaa.uniforms.resolution) fxaa.uniforms.resolution.value.set(1 / bw, 1 / bh);
     hud.resize(w, h);
   };
   window.addEventListener('resize', resize);
 
-  // 월드 갱신 직후 태양 그림자 카메라를 플레이어 주변으로 맞춘다.
-  // (world.update 가 매 프레임 광원 위치를 잡으므로 감싸서 그 뒤에 스냅 결과로 덮어쓴다)
+  // 월드 갱신 뒤에 태양 그림자를 플레이어 곁에 둔다
   const baseWorldUpdate = world.update.bind(world);
   world.update = (dt, focus, camAlt) => {
     baseWorldUpdate(dt, focus, camAlt);
     readSunDir(world, sunDirCur);
-    if (envReady && sunDirCur.dot(envSun) < 0.99995) rebuildEnvironment(true);   // 태양이 움직인 경우에만 재생성
+    // 런타임 재굽기는 비동기 아틀라스 경로로 중복 없이, 2초 스로틀로 묶는다
+    if (envReady && sunDirCur.dot(envSun) < 0.99995) {
+      rebuildEnvironment(true).catch(() => { /* 런타임 재굽기 실패 무시 */ });
+    }
+    const want = pickShadowHalf(focus);
+    if (want !== shadowHalfCur) { shadowHalfCur = want; applyShadowQuality(quality || QUALITY.high); }
     fitSunShadow(focus, sunDirCur);
-    // 필름 그레인 위상을 갱신한다(24Hz 로 양자화해 필름 같은 느낌을 준다)
     grade.uniforms.uTime.value = Math.floor(performance.now() / 41.667) % 2048;
   };
   resize();
 
-  // ---------------- UI ----------------
-  let lastMode = 'bfm';
   let menuOpen = true;
+  // 시네마틱 후처리 입력(태양 화면 위치·정면도, 속도 효과)을 매 프레임 갱신한다
+  const _sunNdc = new THREE.Vector3();
+  const _camFwd = new THREE.Vector3();
+  let speedFXCur = 0;
+  const fxSmooth = (a, b, x) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const updateCinematicFX = (dt) => {
+    camera.updateMatrixWorld();
+    // 태양을 정면으로 바라보는 정도와 화면 안 위치를 잰다
+    _camFwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+    const front = _camFwd.dot(sunDirCur);
+    _sunNdc.copy(camera.position).addScaledVector(sunDirCur, 20000).project(camera);
+    const okSun = Number.isFinite(_sunNdc.x) && Number.isFinite(_sunNdc.y) && Number.isFinite(front);
+    const nx = okSun ? _sunNdc.x : 0;
+    const ny = okSun ? _sunNdc.y : 1;
+    const edgeX = fxSmooth(-1.2, -0.8, nx) * (1 - fxSmooth(0.8, 1.2, nx));
+    const edgeY = fxSmooth(-1.2, -0.8, ny) * (1 - fxSmooth(0.8, 1.2, ny));
+    const face = Math.max(0, Math.min(1, front));
+    const vis = okSun ? face * face * face * edgeX * edgeY : 0;
+    const us = grade.uniforms.uSunScreen.value;
+    us.set(nx * 0.5 + 0.5, ny * 0.5 + 0.5, Number.isFinite(vis) ? Math.max(0, vis) : 0);
+    // 속도 효과: 천음속·초음속 또는 고G 기동일 때만 오른다 (일반 순항은 0)
+    let target = 0;
+    try {
+      if (!menuOpen && game && game.player && !game.paused) {
+        const fm = game.player.fm;
+        const s = fm && fm.s;
+        if (s && !fm.wow) {
+          const machF = fxSmooth(0.86, 1.12, Number.isFinite(s.M) ? s.M : 0);
+          const gF = fxSmooth(5.2, 8.6, Math.abs(Number.isFinite(s.nz) ? s.nz : 1));
+          target = Math.max(machF, gF);
+        }
+      }
+    } catch { target = 0; }
+    const dtc = Number.isFinite(dt) ? Math.max(0, dt) : 0;
+    speedFXCur += (target - speedFXCur) * Math.min(1, dtc * 2.5);
+    speedFXCur = Math.max(0, Math.min(1, Number.isFinite(speedFXCur) ? speedFXCur : 0));
+    grade.uniforms.uSpeedFX.value = speedFXCur;
+  };
+
+  // 화면이 0 크기면 렌더를 건너뛴다
+  const renderFrame = (dt) => {
+    if (window.innerWidth <= 0 || window.innerHeight <= 0) return;
+    updateCinematicFX(dt);
+    composer.render(dt);
+  };
+
+  // ---------------- 사용자 화면 ----------------
+  let lastMode = 'bfm';
   const opts = () => ({
     difficulty: document.querySelector('input[name=diff]:checked').value,
     scheme: document.querySelector('input[name=scheme]:checked').value,
@@ -526,7 +824,6 @@ async function boot() {
     cockpitOnly: $('opt-cockpit').checked, targetToggle: $('opt-target-toggle').checked,
     sens: parseFloat($('opt-sens').value), invertY: $('opt-invert').checked, quality: $('opt-quality').value,
   });
-  // 저장된 설정 복원
   const saved = loadSettings();
   if (saved.difficulty) { const el = document.querySelector(`input[name=diff][value=${saved.difficulty}]`); if (el) el.checked = true; }
   if (saved.scheme) { const el = document.querySelector(`input[name=scheme][value=${saved.scheme}]`); if (el) el.checked = true; }
@@ -547,7 +844,6 @@ async function boot() {
     saveSettings(o);
   };
   document.querySelectorAll('.menu-box input, .menu-box select').forEach((el) => el.addEventListener('input', syncOptions));
-  // 커스텀 키·마우스 설정 화면 (열면 조작 방식을 커스텀으로)
   const keybind = setupKeybind(input, { sens: $('opt-sens'), invert: $('opt-invert') }, syncOptions);
   $('btn-keybind').addEventListener('click', (e) => {
     e.preventDefault();
@@ -572,7 +868,7 @@ async function boot() {
     input.wantLock = false; input.releaseLock();
     menuOpen = true;
     game.running = false;
-    audio.silence();   // 메뉴 루프에서는 audio.update 가 돌지 않으므로 엔진음 등을 직접 끈다
+    audio.silence();
     ['pause', 'end', 'help'].forEach((id) => $(id).classList.add('hidden'));
     $('menu').classList.remove('hidden');
     game.start('runway', opts());
@@ -596,7 +892,6 @@ async function boot() {
     if (show) input.releaseLock(); else if (input.mouseFlight) input.requestLock();
   };
   $('btn-help-close').onclick = () => game.onHelp();
-  // 포인터 록이 풀리면(Esc 등) 배틀필드처럼 일시정지
   input.onLockLost = () => {
     input.lockLostAt = performance.now();
     if (!menuOpen && game.running && !game.paused && input.mouseFlight && $('end').classList.contains('hidden') && $('help').classList.contains('hidden')) {
@@ -616,25 +911,154 @@ async function boot() {
     if (e.code === 'Enter' && !$('end').classList.contains('hidden')) startMode(lastMode);
   });
 
-  // 창을 닫거나 새로고침할 때 진행 중이던 대결 기록 저장
   addEventListener('pagehide', () => game.rec?.flush('abort', true));
 
-  // 메뉴 배경: 활주로의 기체
   syncOptions();
   game.start('runway', opts());
   game.running = false;
+  markBoot('출격 준비');
+
+  // 로딩 덮개 뒤에서 셰이더 미리 달구기 (85부터 100 사이, 출격 스터터 제거)
+  setLoad('셰이더 달구는 중…', 85);
+  await yieldFrame();
+  // 숨은 물체 (조종석, 베이퍼, 리본, 미사일, 화염) 를 잠시 켜서 컴파일에 포함한다
+  const hiddenOnes = [];
+  scene.traverse((o) => {
+    if (o && o.visible === false) { hiddenOnes.push(o); o.visible = true; }
+  });
+  scene.updateMatrixWorld(true);
+  try {
+    if (renderer.compileAsync) await renderer.compileAsync(scene, camera);
+    else if (renderer.compile) renderer.compile(scene, camera);
+  } catch (err) { /* 컴파일 실패 무시 */ }
+  markBoot('셰이더 모으기');
+  // 그림 텍스처 미리 올리기
+  try {
+    const seen = new Set();
+    scene.traverse((o) => {
+      const mats = o && o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : null;
+      if (!mats) return;
+      for (const m of mats) {
+        if (!m) continue;
+        for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap']) {
+          const tex = m[key];
+          if (tex && !seen.has(tex) && renderer.initTexture) {
+            seen.add(tex);
+            try { renderer.initTexture(tex); } catch (err) { /* 올리기 실패 무시 */ }
+          }
+        }
+      }
+    });
+  } catch (err) { /* 그림 미리올리기 실패 무시 */ }
+  await yieldFrame();
+  // 1인칭과 3인칭 시점으로 합성기 한 번씩 미리 돌리기 (후처리와 그림자 지도와 목표물 예열)
+  try {
+    const p = (game && game.player && game.player.fm && game.player.fm.pos) ? game.player.fm.pos.clone() : new THREE.Vector3(330, BASE_ELEV + 60, 0);
+    const keepPos = camera.position.clone();
+    const keepQuat = camera.quaternion.clone();
+    const keepFov = camera.fov;
+    camera.position.copy(p).add(new THREE.Vector3(0, 1.2, 0));
+    camera.lookAt(p.x, p.y + 1, p.z - 50);
+    camera.updateMatrixWorld(true);
+    composer.render(0);
+    await yieldFrame();
+    camera.position.copy(p).add(new THREE.Vector3(-18, 6, 28));
+    camera.lookAt(p);
+    camera.updateMatrixWorld(true);
+    composer.render(0);
+    camera.position.copy(keepPos);
+    camera.quaternion.copy(keepQuat);
+    camera.fov = keepFov;
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+  } catch (err) { /* 미리 그리기 실패 무시 */ }
+  for (const o of hiddenOnes) o.visible = false;
+  markBoot('셰이더 달구기');
   setLoad('완료', 100);
-  await nextFrame();
+  console.log('[boot] 단계별 소요 시간 (밀리초):', bootMs);
+  await yieldFrame();
   $('loading').classList.add('hidden');
   $('menu').classList.remove('hidden');
 
-  // ---------------- 루프 ----------------
+  // ---------------- 진단 갈고리 ----------------
+  const hdrRT = new THREE.WebGLRenderTarget(256, 144, { type: THREE.FloatType, depthBuffer: true, stencilBuffer: false });
+  const hdrBuf = new Float32Array(256 * 144 * 4);
+  function hdrStats() {
+    const prev = renderer.getRenderTarget();
+    renderer.setRenderTarget(hdrRT);
+    renderer.render(scene, camera);
+    renderer.readRenderTargetPixels(hdrRT, 0, 0, 256, 144, hdrBuf);
+    renderer.setRenderTarget(prev);
+    const n = 256 * 144;
+    const lums = new Float32Array(n);
+    let mx = 0, above = 0, sky = 0, gnd = 0, nSky = 0, nGnd = 0;
+    for (let i = 0; i < n; i++) {
+      const r = Math.max(hdrBuf[i * 4], 0), g = Math.max(hdrBuf[i * 4 + 1], 0), b = Math.max(hdrBuf[i * 4 + 2], 0);
+      const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      lums[i] = l;
+      if (l > mx) mx = l;
+      if (l > LIGHT.bloomT) above++;
+      const y = Math.floor(i / 256);
+      if (y >= 72) { sky += l; nSky++; } else { gnd += l; nGnd++; }
+    }
+    const sorted = Array.from(lums).sort((a, b) => a - b);
+    const q = (p) => sorted[Math.min(n - 1, Math.floor(p * n))];
+    return { max: mx, p99: q(0.99), p999: q(0.999), fracAboveT: above / n, skyMean: sky / Math.max(nSky, 1), groundMean: gnd / Math.max(nGnd, 1) };
+  }
+
+  // 고정 카메라 구도 (?view=이름)
+  function applyFixedView(name) {
+    const p = (game && game.player && game.player.fm && game.player.fm.pos) ? game.player.fm.pos.clone() : new THREE.Vector3(330, BASE_ELEV + 60, 0);
+    readSunDir(world, sunDirCur);
+    const look = new THREE.Vector3();
+    if (name === 'sun') {
+      camera.position.copy(p).add(new THREE.Vector3(0, 2, 0));
+      look.copy(p).addScaledVector(sunDirCur, 1000);
+    } else if (name === 'seaSun') {
+      camera.position.set(52000, 300, 8000);
+      look.copy(camera.position).addScaledVector(sunDirCur, 5000);
+    } else if (name === 'seaGrazing') {
+      camera.position.set(52000, 12, 8000);
+      look.set(0, 40, 0);
+    } else if (name === 'airbase') {
+      camera.position.set(330 + 220, BASE_ELEV + 60, 500);
+      look.set(330, BASE_ELEV, 0);
+    } else if (name === 'chase') {
+      camera.position.copy(p).add(new THREE.Vector3(-18, 6, 28));
+      look.copy(p);
+    } else if (name === 'cockpit') {
+      camera.position.copy(p).add(new THREE.Vector3(0, 1.2, 0));
+      look.copy(p).add(new THREE.Vector3(0, 1, -50));
+    } else if (name === 'clouds') {
+      camera.position.copy(p).add(new THREE.Vector3(0, 1200, 0));
+      look.copy(p).add(new THREE.Vector3(3000, 400, 0));
+    } else if (name === 'valley') {
+      camera.position.set(0, 900, -18000);
+      look.set(2000, 500, -24000);
+    } else {
+      return false;
+    }
+    camera.lookAt(look);
+    camera.updateMatrixWorld();
+    return true;
+  }
+  const viewParam = (new URLSearchParams(location.search).get('view') || '').toLowerCase();
+  if (viewParam) applyFixedView(viewParam);
+
+  window.__gfx = window.__gfx || {};
+  window.__gfx.hdrStats = hdrStats;
+  window.__gfx.fps = 0;
+
+  // ---------------- 주 반복 ----------------
   const clock = new THREE.Clock();
-  let menuT = 0, fpsT = 0, frames = 0;
+  let menuT = 0, fpsT = 0, frames = 0, fpsAvg = 60;
+  const damageFlashEl = $('damage-flash');
+  const fovFactor = Math.PI / 180;
   window.__game = game;
   function frame() {
     requestAnimationFrame(frame);
     const dt = Math.min(clock.getDelta(), 0.05);
+    const viewH = renderer.domElement.height;
     if (menuOpen) {
       menuT += dt;
       const p = game.player;
@@ -644,31 +1068,49 @@ async function boot() {
       camera.lookAt(p.fm.pos.x, p.fm.pos.y + 0.5, p.fm.pos.z);
       if (camera.fov !== 50) { camera.fov = 50; camera.updateProjectionMatrix(); }
       world.update(dt, p.fm.pos, camera.position.y);
-      effects.update(dt, world, window.innerHeight, camera.fov * Math.PI / 180);
+      effects.update(dt, world, viewH, camera.fov * fovFactor);
       camera.updateMatrixWorld();
       world.updateCamera(camera);
-      if (window.innerWidth > 0 && window.innerHeight > 0) composer.render(dt);   // 창 크기 0(최소화 등)이면 렌더 생략
+      if (world.updatePAPI) world.updatePAPI(camera.position);
+      renderFrame(dt);
       hud.ctx.setTransform(1, 0, 0, 1, 0, 0);
       hud.ctx.clearRect(0, 0, hud.cv.width, hud.cv.height);
       input.endFrame();
+      frames++; fpsT += dt;
+      if (fpsT > 1) {
+        const f = frames / fpsT;
+        fpsAvg = fpsAvg * 0.5 + f * 0.5;
+        window.__gfx.fps = fpsAvg;
+        window.__fps = fpsAvg;
+        frames = 0; fpsT = 0;
+      }
+      if (viewParam) applyFixedView(viewParam);
       return;
     }
     input.update(dt, game.player ? game.player.fm.ctl.throttle : 0);
     game.update(dt);
     const focus = game.player.fm.pos;
     world.update(dt, focus, camera.position.y);
-    effects.update(game.paused ? 0 : dt, world, window.innerHeight, camera.fov * Math.PI / 180);
+    effects.update(game.paused ? 0 : dt, world, viewH, camera.fov * fovFactor);
     world.updateCamera(camera);
-    if (window.innerWidth > 0 && window.innerHeight > 0) composer.render(dt);
+    if (world.updatePAPI) world.updatePAPI(camera.position);
+    if (viewParam) applyFixedView(viewParam);
+    renderFrame(dt);
     hud.draw(game, camera, dt);
-    $('damage-flash').style.opacity = Math.min(1, game.flashDamage * 2).toFixed(2);
+    if (damageFlashEl) damageFlashEl.style.opacity = Math.min(1, game.flashDamage * 2).toFixed(2);
     input.endFrame();
     frames++; fpsT += dt;
-    if (fpsT > 1) { window.__fps = frames / fpsT; frames = 0; fpsT = 0; }
+    if (fpsT > 1) {
+      const f = frames / fpsT;
+      fpsAvg = fpsAvg * 0.5 + f * 0.5;
+      window.__gfx.fps = fpsAvg;
+      window.__fps = fpsAvg;
+      frames = 0; fpsT = 0;
+    }
   }
   frame();
 
-  // ?debug 전용: 고정 간격으로 시뮬레이션 진행 + 화면 캡처 (백그라운드 탭 검증용)
+  // ?debug 전용 (고정 간격 진행과 화면 갈무리)
   if (new URLSearchParams(location.search).has('debug')) {
     window.__dbg = {
       advance(secs, fn) {
@@ -677,7 +1119,7 @@ async function boot() {
           input.update(1 / 60, game.player.fm.ctl.throttle);
           if (menuOpen) game.updateAircraftState(0); else game.update(1 / 60);
           world.update(1 / 60, game.player.fm.pos, camera.position.y);
-          effects.update(1 / 60, world, window.innerHeight, camera.fov * Math.PI / 180);
+          effects.update(1 / 60, world, renderer.domElement.height, camera.fov * Math.PI / 180);
           input.endFrame();
         }
       },
@@ -699,6 +1141,12 @@ async function boot() {
 }
 
 boot().catch((e) => {
-  console.error(e);
-  $('load-text').textContent = '오류: ' + e.message;
+  const stack = (e && e.stack) ? String(e.stack) : String(e);
+  console.error(stack);
+  // 스택 첫 프레임을 로딩 화면에도 남겨 어느 파일·줄에서 죽었는지 바로 보이게 한다
+  const frames = stack.split('\n').map((s) => s.trim()).filter(Boolean);
+  const first = frames.find((s) => s.startsWith('at ')) || '';
+  const msg = (e && e.message) ? e.message : String(e);
+  const el = $('load-text');
+  if (el) el.textContent = '오류: ' + msg + (first ? ' @ ' + first : '');
 });

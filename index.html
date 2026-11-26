@@ -23,6 +23,7 @@
 
   <div id="loading" class="overlay">
     <div class="load-inner">
+      <div class="load-reticle" aria-hidden="true"><i></i><i></i><i></i></div>
       <div class="load-kicker">TACTICAL AIR COMBAT SIMULATOR</div>
       <div class="load-brand">F-15C EAGLE</div>
       <div class="load-rule" aria-hidden="true"><span></span></div>
@@ -35,6 +36,7 @@
   <div id="menu" class="overlay hidden">
     <div class="brief menu-box">
       <header class="brief-top">
+        <div class="tac-label"><b>TACTICAL BRIEFING</b> // F-15C EAGLE</div>
         <div class="brief-title">
           <div class="brief-kicker">MISSION BRIEF — 1 : 1 BFM</div>
           <div class="brief-brand">F-15C EAGLE</div>
@@ -48,6 +50,7 @@
           <div class="diff-list" role="radiogroup" aria-label="적 난이도">
             <label class="diff lv1" title="규칙 기반 AI, 미사일 + 기관포. BFM 입문용으로 기본 추적만 수행합니다.">
               <input type="radio" name="diff" value="rookie">
+              <span class="rank" aria-hidden="true">I</span>
               <span class="diff-body">
                 <span class="diff-head"><b>신병</b><small class="wpn">미사일</small><span class="pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
                 <span class="diff-desc">BFM 입문용. 기본 추적만 수행합니다.</span>
@@ -55,6 +58,7 @@
             </label>
             <label class="diff lv2" title="규칙 기반 AI, 미사일 + 기관포. 리드·래그 추적과 요요, 브레이크·재킹을 씁니다.">
               <input type="radio" name="diff" value="veteran" checked>
+              <span class="rank" aria-hidden="true">II</span>
               <span class="diff-body">
                 <span class="diff-head"><b>베테랑</b><small class="wpn">미사일</small><span class="pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
                 <span class="diff-desc">리드·래그 추적과 요요, 브레이크·재킹을 씁니다.</span>
@@ -62,6 +66,7 @@
             </label>
             <label class="diff lv3" title="규칙 기반 전문가 AI: 최대 G 리드 추적 + 정밀 기총 추적, 오버슛 관리, 정면 교차 리드 턴·사격 회피, 추력 +15%·G 한계 +1. 미사일 + 기관포">
               <input type="radio" name="diff" value="ace">
+              <span class="rank" aria-hidden="true">III</span>
               <span class="diff-body">
                 <span class="diff-head"><b>에이스</b><small class="wpn">미사일</small><span class="pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
                 <span class="diff-desc">전문가급 추적·회피. 추력 +15% · G 한계 +1.</span>
@@ -69,6 +74,7 @@
             </label>
             <label class="diff lv4" title="강화학습 AI — 전설과 같은 정책에 핸디캡(반응 지연 0.3초·조종 잡음·최대 G 85%·조준 유지 0.5초), 추력 +8%·G 한계 +0.5. 기관포만">
               <input type="radio" name="diff" value="elite">
+              <span class="rank" aria-hidden="true">IV</span>
               <span class="diff-body">
                 <span class="diff-head"><b>엘리트</b><small class="wpn gun">기총</small><span class="pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
                 <span class="diff-desc">강화학습 정책의 약화판. 추력 +8% · G 한계 +0.5.</span>
@@ -76,6 +82,7 @@
             </label>
             <label class="diff lv5" title="강화학습(셀프플레이) 최종 정책, 추력 +15%·G 한계 +1. 기관포만">
               <input type="radio" name="diff" value="legend">
+              <span class="rank" aria-hidden="true">V</span>
               <span class="diff-body">
                 <span class="diff-head"><b>전설</b><small class="wpn gun">기총</small><span class="pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
                 <span class="diff-desc">셀프플레이 최종 정책. 추력 +15% · G 한계 +1.</span>

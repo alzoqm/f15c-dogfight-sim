@@ -1,16 +1,41 @@
 // 게임 관리: 항공기 엔티티, 1:1 공중전(메뉴 배경은 활주로), 무장 운용, 경고, G 효과, 카메라, 이펙트
 import * as THREE from 'three';
 import { FlightModel, aeroToLocal } from './flightmodel.js';
-import { buildF15 } from './aircraftModel.js';
+import { buildF15, disposeModel } from './aircraftModel.js';
 import { AIPilot, SKILL } from './ai.js';
 import { MISSILES } from './weapons.js';
-import { makeVaporCone } from './effects.js';
+import { makeVaporCone, makeOverWingVapor, TrailRibbon } from './effects.js';
+import { LIGHT } from './lighting.js';
 import { D2R, R2D, G0, MS2KT, M2FT, KG2LB, clamp, smoothstep, lerp } from './math.js';
 import { BASE_ELEV, RUNWAY } from './world.js';
 import { isa } from './atmosphere.js';
 import { FightRecorder } from './recorder.js';
 
 const _v = new THREE.Vector3(), _v2 = new THREE.Vector3(), _q = new THREE.Quaternion(), _e = new THREE.Euler();
+// ---- 카메라 안전 가드(여기부터 카메라 구역 전용) ----
+// lookAt 의 up 이 시선과 평행하면 회전 기저가 퇴화해 NaN 쿼터니언이 되고, 그 뒤로 화면이
+// 통째로 사라진다. 시선에 수직인 축을 골라 항상 정규화된 up 을 돌려준다.
+const _camDir = new THREE.Vector3();
+const UP_WORLD = new THREE.Vector3(0, 1, 0);
+function safeCameraUp(dir, prefer, out) {
+  if (!Number.isFinite(dir.x) || !Number.isFinite(dir.y) || !Number.isFinite(dir.z) || dir.lengthSq() < 1e-8) {
+    return out.set(0, 1, 0);
+  }
+  _camDir.copy(dir).normalize();
+  out.copy(prefer);
+  if (!Number.isFinite(out.x) || !Number.isFinite(out.y) || !Number.isFinite(out.z) || out.lengthSq() < 1e-6) out.set(0, 1, 0);
+  out.normalize();
+  // 시선과 평행(abs(dot) > 0.99)이면 수직 대체축을 선택한다
+  if (Math.abs(out.dot(_camDir)) > 0.99) {
+    out.set(0, 0, 1);
+    if (Math.abs(out.dot(_camDir)) > 0.99) out.set(1, 0, 0);
+  }
+  out.addScaledVector(_camDir, -out.dot(_camDir));   // 시선에 직교화
+  if (out.lengthSq() < 1e-8) out.set(0, 1, 0); else out.normalize();
+  return out;
+}
+const vecFinite = (v) => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
+const quatFinite = (q) => Number.isFinite(q.x) && Number.isFinite(q.y) && Number.isFinite(q.z) && Number.isFinite(q.w);
 // 레이더 거리 눈금 (NM). '=' 키로 AUTO → 2 → 5 → … → 80 → AUTO 순환
 // AUTO: 가장 가까운 적(트랙/육안)이 스코프 안쪽 3/4에 들어오는 가장 작은 눈금
 const RADAR_SCALES_NM = [2, 5, 10, 20, 40, 80];
@@ -32,6 +57,21 @@ export class Aircraft {
     this.model = buildF15({ paint, cockpit: isPlayer });
     this.vapor = makeVaporCone();
     this.model.add(this.vapor);
+    // 고기동 주익 윗면 응결 베이퍼(좌우 한 쌍). 강도·시간은 updateEffects 에서 매 프레임 갱신한다
+    this.overWing = makeOverWingVapor();
+    this.model.add(this.overWing);
+    this.overWingI = 0;   // 현재 강도(0..1, 부드럽게 보간)
+    this.overWingT = 0;   // 셰이더 시간(초) — 비행 시간에 맞춰 흐른다
+    this.vaporI = 0;   // 충격파 고리 현재 강도(부드럽게 보간)
+    this.vaporT = 0;   // 충격파 고리 셰이더 시간
+    this.sprayAcc = 0;   // 날개 스프레이 결정적 방출 누적값
+    this.sprayN = 0;   // 날개 스프레이 결정적 흩뿌림 순서
+    this.ribbons = [];
+    for (const side of [-1, 1]) {
+      const rb = new TrailRibbon(game.scene, { width: 0.55, life: 2.2, opacity: 0.65 });
+      game.scene.add(rb.mesh);
+      this.ribbons.push(rb);
+    }
     game.scene.add(this.model);
     this.alive = true; this.exploded = false; this.killCredited = false;
     this.prevPos = new THREE.Vector3();
@@ -94,6 +134,32 @@ export class Aircraft {
     if (this.weapon === 'SRM') return `SRM ${this.stores.aim9} 9X`;
     return `MRM ${this.stores.aim120} 120`;
   }
+  /**
+   * 베이퍼 메시(천음속 콘 + 주익 응결)의 GPU 자원을 반납한다.
+   * clearAll 에서 모델 정리(disposeModel)보다 먼저 부르며, 재호출이나 disposeModel 과 겹쳐도 안전하다.
+   */
+  disposeVapor() {
+    for (const v of [this.vapor, this.overWing]) {
+      if (!v) continue;
+      v.traverse((o) => {
+        if (o.geometry) o.geometry.dispose();
+        const ms = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of ms) if (m && typeof m.dispose === 'function') m.dispose();
+      });
+      v.visible = false;
+      if (v.parent) v.parent.remove(v);
+    }
+    if (this.ribbons) {
+      for (const rb of this.ribbons) {
+        try { rb.dispose(); } catch { /* 정리 실패는 무시 */ }
+      }
+    }
+    this.ribbons = null;
+    this.vapor = null;
+    this.overWing = null;
+    this.overWingI = 0;
+    this.vaporI = 0;
+  }
   /** 발사 가능 구역 (Dynamic Launch Zone) — 고도/접근속도/방위 반영 근사 */
   dlz(wpn, tgt) {
     const fm = this.fm;
@@ -148,8 +214,23 @@ export class Game {
     if (this.messages.length > 5) this.messages.pop();
   }
 
+  /**
+   * 지금 1인칭(조종석) 시점인지 판정한다.
+   * camMode 의 실제 값은 문자열 'cockpit' | 'chase' | 'target' 이다 (숫자 인덱스가 아니다).
+   * 다른 경로에서 숫자 0 이라도 흘러 들어오면 1인칭으로 인식해 계기 연동이 끊기지 않게 한다.
+   */
+  isCockpitView() {
+    const m = this.camMode;
+    return m === 'cockpit' || m === 0;
+  }
+
   clearAll() {
-    for (const a of this.aircraft) this.scene.remove(a.model);
+    for (const a of this.aircraft) {
+      // 베이퍼 메시(콘·주익 응결)를 먼저 정리한다(모델 정리와 겹쳐도 안전, 잔상·자원 누수 방지)
+      if (typeof a.disposeVapor === 'function') a.disposeVapor();
+      this.scene.remove(a.model);
+      disposeModel(a.model);
+    }
     this.aircraft.length = 0;
     this.weapons.clear();
     this.messages.length = 0;
@@ -159,7 +240,9 @@ export class Game {
   // ------------------------------------------------------------------ 시작
   start(mode, opts = {}) {
     this.rec?.flush('abort'); this.rec = null;   // 진행 중이던 대결 기록 저장
-    Object.assign(this.opts, opts);
+    // Object.assign 대상이 undefined 면 TypeError 이므로 항상 객체로 보정한다
+    if (!this.opts) this.opts = {};
+    Object.assign(this.opts, opts || {});
     this.cockpitOnly = !!this.opts.cockpitOnly;   // 1인칭 전용: 시점 전환(C) 불가, 시작 시 조종석 고정
     this.clearAll();
     this.mode = mode;
@@ -175,7 +258,8 @@ export class Game {
     if (mode === 'runway') {
       fm.reset({ pos: new THREE.Vector3(0, BASE_ELEV + 2.08, RUNWAY.length / 2 - 150), heading: 0, speed: 0, gear: true, onGround: true, throttle: 0 });
       fm.ctl.brake = 1;
-      this.camMode = 'chase';
+      // 1인칭 전용 옵션이면 활주로 이륙 모드에서도 조종석 시점으로 시작한다 (예전에는 여기서만 3인칭 고정이었다)
+      this.camMode = this.cockpitOnly ? 'cockpit' : 'chase';
       this.modeLabel = 'FREE FLIGHT';
       this.msg('활주로 36 — 이륙 준비', '200,255,210');
       this.msg({
@@ -564,6 +648,9 @@ export class Game {
   }
 
   updateAircraftState(dt) {
+    // 1인칭 여부는 프레임마다 한 번만 판정한다. 조종석 라이브 데이터(아래 opts.cockpit)는
+    // 이 값이 참인 동안 플레이어 기체에 매 프레임 반드시 non-null 로 전달돼야 한다.
+    const cockpitLive = this.isCockpitView();
     for (const a of this.aircraft) {
       const fm = a.fm;
       // 지면 충돌 → 폭발
@@ -588,7 +675,9 @@ export class Game {
       if (a.model.visible) {
         a.model.position.copy(fm.pos);
         a.model.quaternion.copy(fm.quat);
-        a.model.userData.update(fm, this.time, { stores: a.stores });
+        // cockpit 은 1인칭일 때 { ac, game } 객체, 그 외에는 null (모델 쪽 live.tick 이 MFD 를 갱신하는 조건)
+        const cockpitOpt = (a === this.player && cockpitLive) ? { ac: a, game: this } : null;
+        a.model.userData.update(fm, this.time, { stores: a.stores, camPos: this.camera.position, cockpit: cockpitOpt });
       }
     }
     // 잔해 화재
@@ -664,41 +753,110 @@ export class Game {
     const fx = this.effects, cam = this.camera.position;
     for (const a of this.aircraft) {
       const fm = a.fm, s = fm.s;
-      if (!a.alive || !a.model.visible) continue;
+      if (!a.alive || !a.model.visible) {
+        // 파괴·은닉 시 잔상이 남지 않게 응결 베이퍼도 즉시 끈다
+        if (a.overWing) { a.overWingI = 0; a.overWing.visible = false; }
+        if (a.vapor) { a.vaporI = 0; if (typeof a.vapor.userData.set === 'function') a.vapor.userData.set(0, a.vaporT || 0); else a.vapor.visible = false; }
+        if (a.ribbons) for (const rb of a.ribbons) { if (rb) { rb._sm = 0; rb.update(dt); } }
+        continue;
+      }
       const dCam = fm.pos.distanceTo(cam);
-      if (dCam > 25000) { a.vapor.visible = false; continue; }
+      if (dCam > 25000) {
+        if (a.vapor) { a.vaporI = 0; if (typeof a.vapor.userData.set === 'function') a.vapor.userData.set(0, a.vaporT || 0); else a.vapor.visible = false; }
+        if (a.overWing) { a.overWingI = 0; a.overWing.visible = false; }
+        if (a.ribbons) for (const rb of a.ribbons) if (rb) rb.update(dt);
+        continue;
+      }
       const toW = (x, y, z) => aeroToLocal(_v.set(x, y, z), _v2).applyQuaternion(fm.quat).add(fm.pos);
       const alt = fm.pos.y;
       const humid = smoothstep(7000, 1500, alt);
-      // 베이퍼 콘
-      const cone = smoothstep(0.93, 0.98, s.M) * (1 - smoothstep(1.01, 1.06, s.M)) * (0.3 + 0.7 * humid);
-      a.vapor.visible = cone > 0.02;
-      if (a.vapor.visible) { a.vapor.material.uniforms.uOpacity.value = cone * 0.75; a.vapor.material.uniforms.uTime.value = this.time; }
+      // 태양 방향을 리본과 응결 셰이더에 나눠준다
+      const sunD = this.world && this.world.sunDir ? this.world.sunDir : null;
+      const sunC = LIGHT.sunColor;
+      const ambC = new THREE.Color(0.42, 0.46, 0.55);
+      // 베이퍼 콘: 목표값을 부드럽게 따라가며 깜빡임 없이 오르내린다
+      const coneTarget = smoothstep(0.93, 0.98, s.M) * (1 - smoothstep(1.01, 1.06, s.M)) * (0.3 + 0.7 * humid);
+      a.vaporI = a.vaporI || 0;
+      a.vaporT = (a.vaporT || 0) + dt;
+      {
+        const rate = coneTarget > a.vaporI ? 3.0 : 1.1;
+        a.vaporI = clamp(a.vaporI + (coneTarget - a.vaporI) * Math.min(1, dt * rate), 0, 1);
+      }
+      if (a.vapor) {
+        if (typeof a.vapor.userData.set === 'function') a.vapor.userData.set(a.vaporI * 0.85, a.vaporT);
+        else { a.vapor.visible = a.vaporI > 0.02; }
+        if (typeof a.vapor.userData.setSun === 'function') a.vapor.userData.setSun(sunD, sunC, ambC);
+      }
+      // 주익 상면 응결 베이퍼: 고G 이거나, 고받음각 + 충분한 속도 + 저고도(습도 여유)일 때 나타난다.
+      // 강도는 목표값으로 지수 보간해 계단 없이 부드럽게 오르내린다(상승이 소멸보다 빠르다).
+      if (a.overWing) {
+        const aoaDeg = Math.abs(s.alpha) * R2D;
+        const nzPos = Math.max(0, s.nz);
+        // 3.8G 부근에서 켜지고 7G 이상에서 최대 진폭 — 완만한 선회에서는 사라진다
+        const gOn = smoothstep(2.9, 3.8, nzPos);
+        const gAmp = 0.35 + 0.65 * smoothstep(3.8, 7.2, nzPos);
+        // 받음각 9도 이상에서도 앞전 와류가 갈라져 생긴다
+        const aOn = (alt < 9500) ? smoothstep(8.2, 9.6, aoaDeg) : 0;
+        const aAmp = 0.40 + 0.60 * smoothstep(9.0, 16.0, aoaDeg);
+        // 저속(약 107 kt 이하)에서는 응결이 생길 만한 압력 강하가 없으므로 속도 게이트를 둔다
+        const spdOn = smoothstep(55, 90, s.V);
+        // 중고도 qbar 감쇠 보정: 16,000 ft(4,877 m)에서 습도 여유가 0.82 남도록 감쇠를 완만하게 둔다.
+        // (7.5G 선회면 강도 0.876, 7G 면 0.870 → 요구 범위 0.75~1.0 안에 들어온다. 예전 humid 는 16,000 ft 에서 0.33 이었다)
+        const humidWing = 1 - smoothstep(3000, 10000, alt);
+        const target = clamp(Math.max(gOn * gAmp, aOn * aAmp) * spdOn * (0.30 + 0.70 * humidWing), 0, 1);
+        const rate = target > a.overWingI ? 3.4 : 1.6;
+        a.overWingI = clamp(a.overWingI + (target - a.overWingI) * Math.min(1, dt * rate), 0, 1);
+        a.overWingT += dt;
+        a.overWing.userData.set(a.overWingI, a.overWingT);   // uIntensity/uTime 갱신 + 가시성 토글
+        if (typeof a.overWing.userData.setSun === 'function') a.overWing.userData.setSun(sunD, sunC, ambC);
+      }
       // 비행운 (고고도)
       const contrail = smoothstep(8200, 9500, alt) * (1 - smoothstep(15000, 17000, alt));
-      // 익단 와류 / 날개 상면 응결
-      const vort = smoothstep(4.0, 7.0, s.nz) * (0.25 + 0.75 * humid) * (s.V > 100 ? 1 : 0);
       const step = Math.max(1, Math.floor(fm.vel.length() * dt / 6));
       for (let k = 0; k < step; k++) {
         const back = (k / step) * dt;
         if (contrail > 0.02) {
           for (const y of [-0.68, 0.68]) {
-            const pp = toW(-9.5, y, 0.06).addScaledVector(fm.vel, -back);
+            const pp = toW(-9.5, y, 0.06).addScaledVector(fm.vel, -back).clone();
             fx.smoke.spawn(pp.x, pp.y, pp.z, 0, 0, 0, 30, 2.5, 22, 1, 1, 1, 0.42 * contrail, 0.05, 0);
           }
         }
-        if (vort > 0.03) {
-          for (const y of [-6.6, 6.6]) {
-            const pp = toW(-2.8, y, 0.35).addScaledVector(fm.vel, -back);
-            fx.smoke.spawn(pp.x, pp.y, pp.z, 0, 0, 0, 0.7, 0.5, 2.2, 1, 1, 1, 0.55 * vort, 0.3, 0);
-          }
+      }
+      // 익단 와류: 연속 실크 리본 2개로 잇는다
+      const vort = smoothstep(4.0, 7.0, s.nz) * (0.25 + 0.75 * humid) * (s.V > 100 ? 1 : 0);
+      if (a.ribbons) {
+        for (let ri = 0; ri < 2; ri++) {
+          const rb = a.ribbons[ri];
+          if (!rb) continue;
+          rb.setSun(sunD, sunC, ambC);
+          if (!a.alive || !a.model.visible) { rb.update(dt); continue; }
+          if (dCam > 25000) { rb.update(dt); continue; }
+          if (dCam > 3000) { rb.update(dt); continue; }
+          const tip = toW(-2.8, ri === 0 ? -6.6 : 6.6, 0.35).clone();
+          rb._sm = rb._sm || 0;
+          const rRate = vort > rb._sm ? 4.0 : 1.2;
+          rb._sm = clamp(rb._sm + (vort - rb._sm) * Math.min(1, dt * rRate), 0, 1);
+          if (rb._sm > 0.01) rb.push(tip, rb._sm, dt);
+          else rb.push(tip, 0, dt);
+          rb.update(dt);
         }
       }
-      if (s.nz > 5.5 && humid > 0.3 && Math.random() < 0.8) {
-        for (const y of [-3.2, 3.2]) {
-          const pp = toW(-0.5 - Math.random() * 2, y + (Math.random() - 0.5) * 2.5, -0.6);
-          fx.smoke.spawn(pp.x, pp.y, pp.z, fm.vel.x * 0.85, fm.vel.y * 0.85, fm.vel.z * 0.85, 0.22, 2.5, 4.5, 1, 1, 1, 0.3 * smoothstep(5.5, 8, s.nz) * humid, 4, 0);
+      // 날개 스프레이: 깜빡임 게이트 대신 결정적 방출 속도로 고르게 뿌린다
+      a.sprayAcc = (a.sprayAcc || 0) + dt * 24 * smoothstep(5.5, 8, s.nz) * humid;
+      {
+        let guard = 0;
+        while (a.sprayAcc >= 1 && guard++ < 4) {
+          a.sprayAcc -= 1;
+          a.sprayN = (a.sprayN || 0) + 1;
+          const nn = a.sprayN;
+          for (const y of [-3.2, 3.2]) {
+            const j1 = Math.sin(nn * 12.9898 + y * 78.233) * 0.5 + 0.5;
+            const j2 = Math.sin(nn * 39.425 + y * 11.17) * 0.5;
+            const pp = toW(-0.5 - j1 * 2.0, y + j2 * 2.5, -0.6).clone();
+            fx.smoke.spawn(pp.x, pp.y, pp.z, fm.vel.x * 0.85, fm.vel.y * 0.85, fm.vel.z * 0.85, 0.22, 2.5, 4.5, 1, 1, 1, 0.3 * smoothstep(5.5, 8, s.nz) * humid, 4, 0);
+          }
         }
+        if (a.sprayAcc > 4) a.sprayAcc = 4;
       }
       // 기관포 총구 화염 (우측 날개 뿌리)
       if (a.gunFiring) {
@@ -738,14 +896,21 @@ export class Game {
     const fm = p.fm, I = this.input;
     const model = p.model;
     const parts = model.userData.parts;
+    // 기체 상태가 NaN/Inf 면 이번 프레임 카메라 갱신을 건너뛴다(직전 자세 유지 → 화면 소실 방지)
+    if (!vecFinite(fm.pos)) return;
+    // 시선 누적값도 유한하게 유지(마우스/패드락 경로에서 새어 들어온 NaN 차단)
+    if (!Number.isFinite(this.look.yaw)) this.look.yaw = 0;
+    if (!Number.isFinite(this.look.pitch)) this.look.pitch = 0;
     // 마우스 시점
     if (I.lookDX || I.lookDY) { this.look.yaw -= I.lookDX * 0.004; this.look.pitch -= I.lookDY * 0.004; this.padlock = false; }
     if (!I.a.freeLook && !this.padlock) { this.look.yaw *= Math.exp(-dt * 2.5); this.look.pitch *= Math.exp(-dt * 2.5); }
+    // 시점 판정은 문자열 camMode 기준으로 한 번만 한다 (숫자 0 이 들어와도 1인칭으로 처리)
+    const cockpitNow = this.isCockpitView();
     if (I.wheel) {
-      if (this.camMode === 'cockpit') cam.userData.fovBase = clamp((cam.userData.fovBase || 76) + I.wheel * 4, 30, 95);
+      if (cockpitNow) cam.userData.fovBase = clamp((cam.userData.fovBase || 76) + I.wheel * 4, 30, 95);
       else this.camDist = clamp(this.camDist * (1 + I.wheel * 0.1), 0.5, 4);
     }
-    const shakeAmp = (fm.s.buffet * 0.6 + this.effects.shake * 2 + (p.gunFiring ? 0.15 : 0)) * (this.camMode === 'cockpit' ? 0.012 : 0.05);
+    const shakeAmp = (fm.s.buffet * 0.6 + this.effects.shake * 2 + (p.gunFiring ? 0.15 : 0)) * (cockpitNow ? 0.012 : 0.05);
     const shake = () => (Math.random() - 0.5) * shakeAmp;
     const deadView = !p.alive || fm.crashed;
     // 적 추적 시점: C로 고정 선택하거나, 키를 누르고 있는 동안 일시 전환 (조종석에서는 패드락처럼 시선만 적에게)
@@ -758,8 +923,8 @@ export class Game {
       this._tvMsgPrev = I._tvOn;
     }
     this._noTgtMsgT = Math.max(0, (this._noTgtMsgT || 0) - dt);
-    const mode = tgt && this.camMode !== 'cockpit' ? 'target' : (this.camMode === 'target' ? 'chase' : this.camMode);
-    const padlockNow = this.camMode === 'cockpit' && tgt && I.a.targetView;
+    const mode = cockpitNow ? 'cockpit' : (tgt ? 'target' : (this.camMode === 'target' ? 'chase' : this.camMode));
+    const padlockNow = cockpitNow && tgt && I.a.targetView;
     if (mode !== 'target') this.camTInit = false;
     parts.cockpitGroup.visible = mode === 'cockpit' && !deadView;
     parts.pilotGroup.visible = mode !== 'cockpit';
@@ -767,13 +932,25 @@ export class Game {
 
     if (deadView) {
       // 격추·추락: 마지막 카메라 위치에서 잔해를 바라봄 (너무 멀어지면 150 m 거리로 따라감)
-      if (!this.deathCam) this.deathCam = cam.position.clone();
+      // 위치 값이 NaN/Inf 로 오염되면 lookAt 이 통째로 무너지므로 매 단계 유한성 검사를 둔다
+      if (!this.deathCam || !vecFinite(this.deathCam)) {
+        this.deathCam = vecFinite(cam.position) ? cam.position.clone() : fm.pos.clone().add(new THREE.Vector3(0, 30, 60));
+      }
       const off = _v.subVectors(this.deathCam, fm.pos);
-      if (off.length() > 150) this.deathCam.copy(fm.pos).addScaledVector(off.normalize(), 150);
-      this.deathCam.y = Math.max(this.deathCam.y, this.world.heightAt(this.deathCam.x, this.deathCam.z) + 20);
+      const reach = off.length();
+      if (!Number.isFinite(reach)) {
+        this.deathCam.copy(fm.pos).add(new THREE.Vector3(0, 40, 80));
+      } else if (reach > 150) {
+        this.deathCam.copy(fm.pos).addScaledVector(off.normalize(), 150);
+      }
+      const groundY = this.world.heightAt(this.deathCam.x, this.deathCam.z);
+      if (Number.isFinite(groundY)) this.deathCam.y = Math.max(this.deathCam.y, groundY + 20);
+      if (!Number.isFinite(this.deathCam.y)) this.deathCam.y = fm.pos.y + 30;
       cam.position.copy(this.deathCam);
-      cam.up.set(0, 1, 0);
+      // 위쪽이 시선과 겹쳐도(정수리/발밑을 내려다보는 경우) 퇴화하지 않게 안전한 up 을 쓴다
+      safeCameraUp(_v2.subVectors(fm.pos, cam.position), UP_WORLD, cam.up);
       cam.lookAt(fm.pos);
+      if (!quatFinite(cam.quaternion)) { cam.position.copy(this.deathCam); cam.up.copy(UP_WORLD); cam.lookAt(fm.pos.x, fm.pos.y, fm.pos.z - 1); }
     } else if (mode === 'cockpit') {
       // 패드락: 록된 표적(또는 추적 키를 누른 동안 가장 가까운 적) 방향으로 시선
       const pl = padlockNow ? tgt : (this.padlock && p.lock && p.lock.alive ? p.lock : null);
@@ -788,11 +965,15 @@ export class Game {
       this.look.pitch = clamp(this.look.pitch, -0.8, 1.55);
       // 조종사 눈 위치 (G에 의한 머리 처짐)
       const sag = clamp((fm.s.nz - 1) * 0.012, -0.05, 0.1);
-      _v.set(0, 1.12 - sag, -4.75).applyQuaternion(fm.quat);
+      _v.set(0, 1.15 - sag, -4.75).applyQuaternion(fm.quat);
       cam.position.copy(fm.pos).add(_v);
-      _e.set(this.look.pitch - 0.07 + shake(), this.look.yaw + shake(), 0, 'YXZ');   // 기본 시선 4° 아래
+      // 기본 시선은 0.04 rad(약 2.3도) 아래를 향한다. 글레어실드 윗변이 화면 중앙 에임을 가리지 않게 하고,
+      // 정면 HUD 는 중앙 위쪽에 남기며, 계기판의 3개 MFD(눈 기준 약 31도 아래)와 예비 계기판이 화면 아래쪽에 들어오게 하는 값이다.
+      _e.set(this.look.pitch - 0.04 + shake(), this.look.yaw + shake(), 0, 'YXZ');
       _q.setFromEuler(_e);
       cam.quaternion.copy(fm.quat).multiply(_q);
+      // 기체 자세가 오염돼도 시선(조종사 머리)은 유지한다 → NaN 쿼터니언으로 화면 소실 방지
+      if (!quatFinite(cam.quaternion) || !vecFinite(cam.position)) { cam.quaternion.copy(_q); cam.position.copy(fm.pos); }
       fov = cam.userData.fovBase || 76;
     } else if (mode === 'target') {
       // 내 기체 뒤-위에서 적 방향을 바라봄: 내 기체는 화면 아래, 적은 화면 중앙 부근 (거리에 따라 시야각 조절)
@@ -800,12 +981,19 @@ export class Game {
       const toT = _v2.subVectors(tp, fm.pos);
       const range = toT.length();
       toT.normalize();
+      // 거리가 0 이거나 좌표가 오염되면 기수 방향으로 대체(정규화 실패 → NaN 전파 차단)
+      if (!vecFinite(toT) || toT.lengthSq() < 1e-8) toT.set(0, 0, -1).applyQuaternion(fm.quat);
       // 카메라 '위' 방향: 내 기체의 위쪽과 월드 위쪽을 섞어 안정적으로 (배면 비행 시에도 어지럽지 않게)
       const acUp = _v.set(0, 1, 0).applyQuaternion(fm.quat);
-      const up = new THREE.Vector3(0, 1, 0).lerp(acUp, 0.35).normalize();
-      if (Math.abs(up.dot(toT)) > 0.95) up.copy(acUp);
-      const side = new THREE.Vector3().crossVectors(toT, up).normalize();
-      const camUp = new THREE.Vector3().crossVectors(side, toT).normalize();
+      const up = new THREE.Vector3(0, 1, 0).lerp(acUp, 0.35);
+      // 시선과 평행(또는 거의 평행)하면 수직 대체축을 골라 lookAt 퇴화를 막는다
+      safeCameraUp(toT, up, up);
+      const side = new THREE.Vector3().crossVectors(toT, up);
+      if (side.lengthSq() < 1e-10) side.set(1, 0, 0);
+      side.normalize();
+      const camUp = new THREE.Vector3().crossVectors(side, toT);
+      if (camUp.lengthSq() < 1e-10) camUp.copy(up);
+      camUp.normalize();
       const dist = 26 * this.camDist;
       const pos = fm.pos.clone().addScaledVector(toT, -dist).addScaledVector(camUp, 7 * this.camDist + 1.5);
       // 적과 내 기체의 중간을 약간 적 쪽으로 바라봄
@@ -813,26 +1001,36 @@ export class Game {
       const m = new THREE.Matrix4().lookAt(pos, look, camUp);
       const qT = new THREE.Quaternion().setFromRotationMatrix(m);
       if (!this.camTInit) { this.camTQ.copy(qT); this.camTInit = true; }
-      this.camTQ.slerp(qT, 1 - Math.exp(-dt * 6));   // 회전만 부드럽게 (위치는 기체에 고정 → 고속에서도 뒤처지지 않음)
-      cam.position.copy(pos);
+      // 회전만 부드럽게 (위치는 기체에 고정 → 고속에서도 뒤처지지 않음)
+      if (quatFinite(qT) && quatFinite(this.camTQ)) this.camTQ.slerp(qT, 1 - Math.exp(-dt * 6));
+      if (!quatFinite(this.camTQ)) { if (quatFinite(qT)) this.camTQ.copy(qT); else this.camTQ.identity(); }
+      if (vecFinite(pos)) cam.position.copy(pos);
       cam.quaternion.copy(this.camTQ);
       cam.position.x += shake(); cam.position.y += shake();
       fov = clamp(62 + clamp(fm.s.V / 40, 0, 8) - clamp((range - 1500) / 400, 0, 12), 50, 70);
     } else if (mode === 'chase') {
-      this.chaseQ.slerp(fm.quat, 1 - Math.exp(-dt * 7));
+      // 시선 피치를 ±1.48 rad(±85°)로 클램프한다. 90° 근처에서는 카메라 뒤-위 오프셋이
+      // up 과 평행해져 회전 기저가 퇴화하고, 자세가 NaN 으로 튀면서 화면이 사라진다.
+      this.look.pitch = clamp(this.look.pitch, -1.48, 1.48);
+      if (quatFinite(fm.quat) && quatFinite(this.chaseQ)) this.chaseQ.slerp(fm.quat, 1 - Math.exp(-dt * 7));
+      if (!quatFinite(this.chaseQ)) this.chaseQ.identity();
       const dist = 22 * this.camDist;
       _e.set(this.look.pitch - 0.09, this.look.yaw, 0, 'YXZ');
       _q.setFromEuler(_e);
       const q = this.chaseQ.clone().multiply(_q);
-      _v.set(0, 4.2 * this.camDist + 0.5, dist).applyQuaternion(q);
+      if (quatFinite(q)) cam.quaternion.copy(q); else cam.quaternion.copy(_q);
+      _v.set(0, 4.2 * this.camDist + 0.5, dist).applyQuaternion(cam.quaternion);
       cam.position.copy(fm.pos).add(_v);
-      cam.quaternion.copy(q);
       cam.position.x += shake(); cam.position.y += shake();
       fov = 60 + clamp(fm.s.V / 40, 0, 10);
     }
     // 지형 아래로 카메라가 들어가지 않도록
     const gh = this.world.heightAt(cam.position.x, cam.position.z) + 1.5;
-    if (cam.position.y < gh) cam.position.y = gh;
+    if (Number.isFinite(gh) && cam.position.y < gh) cam.position.y = gh;
+    // 최후 방어: 위치/회전/화각이 오염되면 복구하고 화면 소실을 막는다
+    if (!vecFinite(cam.position)) { cam.position.copy(fm.pos); cam.position.y += 20; }
+    if (!quatFinite(cam.quaternion)) cam.quaternion.identity();
+    if (!Number.isFinite(fov)) fov = 62;
     if (Math.abs(cam.fov - fov) > 0.05) { cam.fov += (fov - cam.fov) * Math.min(1, dt * 5 + (dt === 0 ? 1 : 0)); cam.updateProjectionMatrix(); }
     cam.updateMatrixWorld();
   }

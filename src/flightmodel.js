@@ -22,6 +22,8 @@ const _rw = new THREE.Vector3();
 const _vp = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
 const _side = new THREE.Vector3();
+const _gFwd = new THREE.Vector3();   // 지면 접촉 전용 (공용 _fwd/_side 오염 방지)
+const _gSide = new THREE.Vector3();
 const _F = new THREE.Vector3();
 const _Fw = new THREE.Vector3();     // 월드 좌표 합력 (지면 접촉)
 const _Mw = new THREE.Vector3();     // 월드 좌표 합모멘트 (지면 접촉)
@@ -95,11 +97,19 @@ class FCS {
     this.prevAlpha = 0;
     this.qDot = 0;
     this.prevQ = 0;
+    this.gHold = null;      // 스틱 중립 시 유지할 비행경로각 (초기값 없음)
+    this.relT = 0;          // 스틱 중립 유지 시간
     this.blend = 0;
     this.out = { de: 0, da: 0, dr: 0 };
     this.alphaLimited = false;
   }
-  reset() { this.nzI = 0; this.nzF = 1; this.blend = 0; }
+  reset() {
+    this.nzI = 0; this.nzF = 1; this.blend = 0;
+    // 미분·저역필터 상태 초기화 (재사용 시 이전 기체 상태가 새어 들어가지 않도록)
+    this.alphaDot = 0; this.prevAlpha = 0; this.qDot = 0; this.prevQ = 0;
+    this.gHold = null; this.relT = 0;
+    this.alphaLimited = false;
+  }
 
   compute(ac, s, A, dt) {
     const d = ac.data, c = ac.ctl, L = d.surf;
@@ -118,6 +128,9 @@ class FCS {
       this.nzI = 0;
       this.nzF = Math.max(-1, Math.min(3, s.nz || 1));
       this.alphaLimited = false;
+      // 직결 모드에서는 자세 유지(G 홀드) 상태를 쓰지 않는다
+      this.gHold = null;
+      this.relT = 0;
       return o;
     }
 
@@ -268,6 +281,7 @@ export class FlightModel {
     this.wow = false;
     this.gearContact = [0, 0, 0];   // 압축량 (시각효과용)
     this.touchdownEvent = 0;        // 바퀴 접지 충격 이벤트 (타이어 연기)
+    this.tailStrike = 0;            // 테일 스트라이크 지속 표시 (0..1, 매 스텝 감쇠)
     this.time = 0;
     this.overG = 0;
     this.maxG = 1;
@@ -309,8 +323,13 @@ export class FlightModel {
       en.failed = false;
       en.n = throttle > 0 ? F15C.engine.idleN + (1 - F15C.engine.idleN) * Math.min(throttle / 0.8, 1) : F15C.engine.idleN;
       en.ab = 0;
+      en.abTimer = 0;      // 애프터버너 점화 지연 타이머 초기화 (P2)
+      en.nozzle = 0;       // 노즐 개도(시각효과) 초기화 (P2)
+      en.thrust = 0;
+      en.ff = 0;
     }
     this.hp = 100; this.destroyed = false; this.crashed = false; this.crashReason = '';
+    this.tailStrike = 0;   // 테일 스트라이크 표시/손상 상태 초기화 (P4)
     this.wow = onGround;
     this.fcs.reset();
     if (!onGround) this.fcs.blend = 1;
@@ -344,6 +363,7 @@ export class FlightModel {
   step(dt, world) {
     if (this.crashed) return;
     this.time += dt;
+    if (this.tailStrike > 0) this.tailStrike = Math.max(0, this.tailStrike - 2 * dt);   // 긁힘 표시 감쇠 (P4)
     const d = F15C, s = this.s, A = this.A, ai = this.aeroIn;
     this.updateInertia();
     const m = this.mass;
@@ -506,7 +526,7 @@ export class FlightModel {
     s.ps = V > 1 ? ((thrust - s.drag) * V) / (m * G0) : 0;
 
     // ---- 충돌 판정
-    this.checkCrash(world, groundH);
+    this.checkCrash(world, groundH, dt);
   }
 
   groundContact(dt, world, s) {
@@ -534,12 +554,12 @@ export class FlightModel {
         if (pen > g.stroke) Fn += 4e6 * (pen - g.stroke);
         Fn = Math.max(0, Fn);
         this.gearContact[i] = comp;
-        // 바퀴 방향 (기수 방향의 수평 투영)
-        _fwd.set(0, 0, -1).applyQuaternion(this.quat);
-        _fwd.y = 0; _fwd.normalize();
-        if (g.steer) _fwd.applyAxisAngle(UP, -this.steer);
-        _side.crossVectors(_fwd, UP).normalize(); // 오른쪽
-        const vr = _vp.dot(_fwd), vs = _vp.dot(_side);
+        // 바퀴 방향 (기수 방향의 수평 투영) — 공용 _fwd/_side를 건드리지 않고 지면 전용 벡터 사용 (P3)
+        _gFwd.set(0, 0, -1).applyQuaternion(this.quat);
+        _gFwd.y = 0; _gFwd.normalize();
+        if (g.steer) _gFwd.applyAxisAngle(UP, -this.steer);
+        _gSide.crossVectors(_gFwd, UP).normalize(); // 오른쪽
+        const vr = _vp.dot(_gFwd), vs = _vp.dot(_gSide);
         const mu = 0.022 + (g.brake ? this.ctl.brake * 0.5 : 0);
         const Fr = -mu * Fn * Math.tanh(vr / 0.4);
         const Fs = -0.85 * Fn * clamp(vs / 0.35, -1, 1);
@@ -552,7 +572,7 @@ export class FlightModel {
     }
   }
 
-  checkCrash(world, groundH) {
+  checkCrash(world, groundH, dt = 1 / 240) {
     if (this.crashed) return;
     // 해수면/지형 충돌 (동체 하드포인트)
     const hp = F15C.hardpoints;
@@ -564,11 +584,11 @@ export class FlightModel {
         const spd = this.vel.length();
         const isTail = i >= 8 && i <= 9;
         if (isTail && spd < 110 && this.vel.y > -2 && this.gearPos > 0.97) {
-          // 꼬리 긁힘(테일 스트라이크) — 손상만
+          // 꼬리 긁힘(테일 스트라이크) — 손상만. 초당 약 6의 손상을 실제 dt로 적분 (P4)
           this.tailStrike = 1;
           this.pos.y += hg - py;
           if (this.vel.y < 0) this.vel.y = 0;
-          this.damage(6 / 240, '테일 스트라이크');   // 긁히는 동안 초당 약 6
+          this.damage(6 * dt, '테일 스트라이크');
           continue;
         }
         const reason = hg <= 0.5 && world.isWater?.(px, pz)
